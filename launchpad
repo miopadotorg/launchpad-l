@@ -1246,8 +1246,6 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             return
 
         icon_size = max(32, int(self.cfg.get("icon_size", 56)))
-        tile_min_w = max(100, icon_size + 46)
-        tile_min_h = max(102, icon_size + 50)
         self.total_pages = (len(self.filtered) + self.page_size - 1) // self.page_size
 
         for p_idx in range(self.total_pages):
@@ -1256,8 +1254,10 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             grid.set_row_spacing(10)
             grid.set_column_homogeneous(True)
             grid.set_row_homogeneous(True)
-            grid.set_halign(Gtk.Align.START)
-            grid.set_valign(Gtk.Align.START)
+            grid.set_halign(Gtk.Align.FILL)
+            grid.set_hexpand(True)
+            grid.set_valign(Gtk.Align.FILL)
+            grid.set_vexpand(True)
             grid.add_css_class("launchpad-grid")
 
             start = p_idx * self.page_size
@@ -1273,13 +1273,15 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
 
             # Fill empty trailing slots with transparent spacers (visible to layout!)
             # so sparse last pages and search results align top-to-bottom, left-to-right
-            # and keep the exact same card & tile dimensions.
+            # and keep the exact same card & tile dimensions without inflating width.
             if len(chunk) < self.page_size:
                 for slot in range(len(chunk), self.page_size):
                     r = slot // self.columns
                     c = slot % self.columns
                     spacer = Gtk.Box()
-                    spacer.set_size_request(tile_min_w, tile_min_h)
+                    spacer.set_size_request(1, 1)
+                    spacer.set_hexpand(True)
+                    spacer.set_vexpand(True)
                     spacer.set_opacity(0.0)
                     spacer.set_can_target(False)
                     grid.attach(spacer, c, r, 1, 1)
