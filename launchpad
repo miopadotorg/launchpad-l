@@ -1435,15 +1435,29 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         max_row_on_page = (page_count - 1) // self.columns
 
         if direction == "right":
-            if self.selected_index >= total - 1:
+            if col < self.columns - 1 and local_idx + 1 < page_count:
+                new_idx = self.selected_index + 1
+            elif self.current_page < self.total_pages - 1:
+                next_page_start = (self.current_page + 1) * self.page_size
+                next_page_count = min(self.page_size, total - next_page_start)
+                target_local = min(row * self.columns, next_page_count - 1)
+                new_idx = next_page_start + target_local
+            else:
                 self._trigger_bounce("right")
                 return
-            new_idx = self.selected_index + 1
         elif direction == "left":
-            if self.selected_index <= 0:
+            if col > 0:
+                new_idx = self.selected_index - 1
+            elif self.current_page > 0:
+                prev_page_start = (self.current_page - 1) * self.page_size
+                prev_page_count = min(self.page_size, total - prev_page_start)
+                target_local = min(
+                    row * self.columns + (self.columns - 1), prev_page_count - 1
+                )
+                new_idx = prev_page_start + target_local
+            else:
                 self._trigger_bounce("left")
                 return
-            new_idx = self.selected_index - 1
         elif direction == "down":
             if row >= max_row_on_page:
                 # At the bottom row of the grid -> bounce back smoothly
