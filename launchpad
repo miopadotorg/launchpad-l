@@ -1246,6 +1246,8 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             return
 
         icon_size = max(32, int(self.cfg.get("icon_size", 56)))
+        tile_min_w = max(100, icon_size + 46)
+        tile_min_h = max(102, icon_size + 50)
         self.total_pages = (len(self.filtered) + self.page_size - 1) // self.page_size
 
         for p_idx in range(self.total_pages):
@@ -1254,8 +1256,8 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             grid.set_row_spacing(10)
             grid.set_column_homogeneous(True)
             grid.set_row_homogeneous(True)
-            grid.set_halign(Gtk.Align.CENTER)
-            grid.set_valign(Gtk.Align.CENTER)
+            grid.set_halign(Gtk.Align.START)
+            grid.set_valign(Gtk.Align.START)
             grid.add_css_class("launchpad-grid")
 
             start = p_idx * self.page_size
@@ -1269,12 +1271,18 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
                 grid.attach(btn, col, row, 1, 1)
                 page_buttons.append(btn)
 
-            # Keep card width steady on sparse search results
-            if p_idx == 0 and len(chunk) < self.columns:
-                for col in range(len(chunk), self.columns):
+            # Fill empty trailing slots with transparent spacers (visible to layout!)
+            # so sparse last pages and search results align top-to-bottom, left-to-right
+            # and keep the exact same card & tile dimensions.
+            if len(chunk) < self.page_size:
+                for slot in range(len(chunk), self.page_size):
+                    r = slot // self.columns
+                    c = slot % self.columns
                     spacer = Gtk.Box()
-                    spacer.set_visible(False)
-                    grid.attach(spacer, col, 0, 1, 1)
+                    spacer.set_size_request(tile_min_w, tile_min_h)
+                    spacer.set_opacity(0.0)
+                    spacer.set_can_target(False)
+                    grid.attach(spacer, c, r, 1, 1)
 
             self._page_tiles.append(page_buttons)
             self.grid_stack.add_named(grid, f"page-{p_idx}")
@@ -1440,8 +1448,8 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             elif self.current_page < self.total_pages - 1:
                 next_page_start = (self.current_page + 1) * self.page_size
                 next_page_count = min(self.page_size, total - next_page_start)
-                target_local = min(row * self.columns, next_page_count - 1)
-                new_idx = next_page_start + target_local
+                target_row = min(row, (next_page_count - 1) // self.columns)
+                new_idx = next_page_start + target_row * self.columns
             else:
                 self._trigger_bounce("right")
                 return
