@@ -1,0 +1,36 @@
+{
+  "grid_columns": 6,
+  "grid_rows": 4,
+  "icon_size": 56,
+  "corner_radius": 22,
+  "animation_duration_ms": 240,
+  "background": {
+    "mode": "solid",
+    "value": "rgba(22, 24, 34, 0.72)",
+    "blur_radius": 0,
+    "overlay_opacity": 0.0
+  },
+  "presets": [
+    {
+      "name": "Obsidian Glass",
+      "mode": "solid",
+      "value": "rgba(22, 24, 34, 0.72)",
+      "overlay_opacity": 0.0
+    },
+    {
+      "name": "Lavender Mist",
+      "mode": "gradient",
+      "value": "linear-gradient(135deg, rgba(30, 30, 46, 0.88) 0%, rgba(49, 50, 68, 0.84) 50%, rgba(69, 71, 90, 0.82) 100%)",
+      "overlay_opacity": 0.08
+    },
+    {
+      "name": "Tahoe Wallpaper",
+      "mode": "image",
+      "value": "~/.config/launchpad/backgrounds/default.jpg",
+      "blur_radius": 18,
+      "overlay_opacity": 0.42
+    }
+  ],
+  "font_family": "Inter",
+  "close_on_focus_loss": true
+}

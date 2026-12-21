@@ -1,0 +1,1751 @@
+#!/usr/bin/python3
+"""Launchpad — Lightweight centered Liquid Glass application launcher.
+
+Built with Python 3, GTK4, gtk4-layer-shell, and optional Pillow background blur.
+Floats as a compact centered card over your live desktop (like Fuzzel), with
+zero fullscreen dimming or blurring of the surrounding workspace.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import sys
+
+
+def _get_socket_path() -> str:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/launchpad-{os.getuid()}"
+    return os.path.join(runtime_dir, "launchpad.sock")
+
+
+def _try_fast_ipc() -> bool:
+    """Fast-path client before importing GTK/GI (~12ms toggle latency)."""
+    args = sys.argv[1:]
+    if "--daemon" in args:
+        return False
+    sock_path = _get_socket_path()
+    if not os.path.exists(sock_path):
+        return False
+    cmd = "toggle"
+    for flag in ("--quit", "--reload", "--next-bg", "--show", "--hide", "--toggle"):
+        if flag in args:
+            cmd = flag[2:]
+            break
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(0.3)
+    try:
+        sock.connect(sock_path)
+        sock.sendall((cmd + "\n").encode("utf-8"))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+if __name__ == "__main__" and _try_fast_ipc():
+    raise SystemExit(0)
+
+import configparser
+import ctypes
+import hashlib
+import json
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+# Preload libgtk4-layer-shell BEFORE importing gi.repository.Gtk so
+# gtk4-layer-shell can interpose Wayland surface creation reliably.
+for _soname in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
+    try:
+        ctypes.CDLL(_soname, mode=ctypes.RTLD_GLOBAL)
+        break
+    except OSError:
+        continue
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+
+from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell, Pango
+
+APP_ID = "dev.local.launchpad"
+XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+XDG_CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+
+CONFIG_DIR = XDG_CONFIG_HOME / "launchpad"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+STYLE_FILE = CONFIG_DIR / "style.css"
+BACKGROUNDS_DIR = CONFIG_DIR / "backgrounds"
+CACHE_DIR = XDG_CACHE_HOME / "launchpad"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "grid_columns": 6,
+    "grid_rows": 4,
+    "icon_size": 56,
+    "corner_radius": 22,
+    "animation_duration_ms": 240,
+    "background": {
+        "mode": "solid",
+        "value": "rgba(22, 24, 34, 0.72)",
+        "blur_radius": 0,
+        "overlay_opacity": 0.0,
+    },
+    "presets": [
+        {
+            "name": "Obsidian Glass",
+            "mode": "solid",
+            "value": "rgba(22, 24, 34, 0.72)",
+            "overlay_opacity": 0.0,
+        },
+        {
+            "name": "Lavender Mist",
+            "mode": "gradient",
+            "value": "linear-gradient(135deg, rgba(30, 30, 46, 0.88) 0%, rgba(49, 50, 68, 0.84) 50%, rgba(69, 71, 90, 0.82) 100%)",
+            "overlay_opacity": 0.08,
+        },
+        {
+            "name": "Tahoe Wallpaper",
+            "mode": "image",
+            "value": "~/.config/launchpad/backgrounds/default.jpg",
+            "blur_radius": 18,
+            "overlay_opacity": 0.42,
+        },
+    ],
+    "font_family": "Inter",
+    "close_on_focus_loss": True,
+}
+
+FIELD_CODE_RE = re.compile(r"(?<!%)%[fFuUdDnNickvm]")
+FALLBACK_ICONS = ("application-x-executable", "applications-other", "image-missing")
+TERMINAL_CANDIDATES = (
+    "ghostty",
+    "kitty",
+    "foot",
+    "wezterm",
+    "alacritty",
+    "ptyxis",
+    "gnome-terminal",
+    "xfce4-terminal",
+    "xterm",
+)
+
+
+def expand_path(raw: str) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(raw)))
+
+
+def ensure_dirs() -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    BACKGROUNDS_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, val in override.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def load_config() -> dict[str, Any]:
+    ensure_dirs()
+    if not CONFIG_FILE.exists():
+        save_config(DEFAULT_CONFIG)
+        return json.loads(json.dumps(DEFAULT_CONFIG))
+    try:
+        raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return json.loads(json.dumps(DEFAULT_CONFIG))
+        return deep_merge(DEFAULT_CONFIG, raw)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[launchpad] Failed to parse config.json: {exc}", file=sys.stderr)
+        return json.loads(json.dumps(DEFAULT_CONFIG))
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    ensure_dirs()
+    tmp = CONFIG_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(CONFIG_FILE)
+
+
+@dataclass(slots=True)
+class AppEntry:
+    desktop_id: str
+    name: str
+    generic_name: str
+    comment: str
+    keywords: str
+    exec_cmd: str
+    icon: str
+    path: str
+    terminal: bool
+    search_blob: str = field(init=False)
+    name_lower: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.name_lower = self.name.casefold()
+        parts = (self.name, self.generic_name, self.comment, self.keywords)
+        self.search_blob = " ".join(p for p in parts if p).casefold()
+
+
+def get_application_dirs() -> list[Path]:
+    """Return application directories from lowest to highest priority."""
+    ordered = [
+        Path("/usr/share/applications"),
+        Path("/usr/local/share/applications"),
+        Path("/var/lib/flatpak/exports/share/applications"),
+        XDG_DATA_HOME / "flatpak" / "exports" / "share" / "applications",
+        XDG_DATA_HOME / "applications",
+    ]
+    xdg_dirs = os.environ.get("XDG_DATA_DIRS", "")
+    extras: list[Path] = []
+    for entry in reversed(xdg_dirs.split(":")):
+        if not entry:
+            continue
+        p = Path(entry) / "applications"
+        if p not in ordered and p not in extras:
+            extras.append(p)
+    return extras + ordered
+
+
+def parse_desktop_file(filepath: Path, desktop_id: str) -> tuple[str, AppEntry | None]:
+    """Return ('ok', entry), ('hidden', None), or ('skip', None)."""
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    parser.optionxform = str
+    try:
+        parser.read(filepath, encoding="utf-8")
+    except (OSError, configparser.Error, UnicodeDecodeError):
+        return ("skip", None)
+
+    if not parser.has_section("Desktop Entry"):
+        return ("skip", None)
+
+    sec = parser["Desktop Entry"]
+    if sec.get("Hidden", "").strip().lower() == "true":
+        return ("hidden", None)
+    if sec.get("NoDisplay", "").strip().lower() == "true":
+        return ("hidden", None)
+
+    entry_type = sec.get("Type", "").strip()
+    if entry_type and entry_type != "Application":
+        return ("skip", None)
+
+    name = sec.get("Name", "").strip()
+    exec_cmd = sec.get("Exec", "").strip()
+    if not name or not exec_cmd:
+        return ("skip", None)
+
+    try_exec = sec.get("TryExec", "").strip()
+    if try_exec:
+        try_path = expand_path(try_exec)
+        if try_path.is_absolute():
+            if not (try_path.is_file() and os.access(try_path, os.X_OK)):
+                return ("skip", None)
+        elif shutil.which(try_exec) is None:
+            return ("skip", None)
+
+    keywords_raw = sec.get("Keywords", "").strip().replace(";", " ")
+    entry = AppEntry(
+        desktop_id=desktop_id,
+        name=name,
+        generic_name=sec.get("GenericName", "").strip(),
+        comment=sec.get("Comment", "").strip(),
+        keywords=keywords_raw,
+        exec_cmd=exec_cmd,
+        icon=sec.get("Icon", "").strip(),
+        path=sec.get("Path", "").strip(),
+        terminal=sec.get("Terminal", "").strip().lower() == "true",
+    )
+    return ("ok", entry)
+
+
+def scan_desktop_entries() -> list[AppEntry]:
+    """Scan XDG application directories with proper override precedence."""
+    entries: dict[str, AppEntry] = {}
+    for app_dir in get_application_dirs():
+        if not app_dir.is_dir():
+            continue
+        try:
+            files = sorted(app_dir.rglob("*.desktop"))
+        except OSError:
+            continue
+        for fp in files:
+            if not fp.is_file():
+                continue
+            try:
+                rel = fp.relative_to(app_dir)
+            except ValueError:
+                continue
+            desktop_id = "-".join(rel.parts)
+            status, entry = parse_desktop_file(fp, desktop_id)
+            if status == "hidden":
+                entries.pop(desktop_id, None)
+            elif status == "ok" and entry is not None:
+                entries[desktop_id] = entry
+
+    return sorted(entries.values(), key=lambda e: e.name_lower)
+
+
+def find_terminal() -> list[str]:
+    env_term = os.environ.get("TERMINAL", "").strip()
+    if env_term:
+        parts = shlex.split(env_term)
+        if parts and shutil.which(parts[0]):
+            return parts
+    for term in TERMINAL_CANDIDATES:
+        if shutil.which(term):
+            return [term]
+    return ["xterm"]
+
+
+def build_exec_argv(entry: AppEntry) -> list[str]:
+    cleaned = FIELD_CODE_RE.sub("", entry.exec_cmd)
+    cleaned = cleaned.replace("%%", "%").strip()
+    try:
+        argv = shlex.split(cleaned)
+    except ValueError:
+        argv = cleaned.split()
+    if not argv:
+        return []
+    if entry.terminal:
+        term = find_terminal()
+        if term[0] in ("gnome-terminal",):
+            return term + ["--"] + argv
+        return term + ["-e"] + argv
+    return argv
+
+
+def launch_app(entry: AppEntry) -> bool:
+    argv = build_exec_argv(entry)
+    if not argv:
+        return False
+    cwd = str(Path.home())
+    if entry.path:
+        candidate = expand_path(entry.path)
+        if candidate.is_dir():
+            cwd = str(candidate)
+    try:
+        subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+        return True
+    except OSError as exc:
+        print(f"[launchpad] Failed to launch {entry.name}: {exc}", file=sys.stderr)
+        return False
+
+
+def fuzzy_subsequence_score(query: str, text: str) -> int:
+    q_idx = 0
+    q_len = len(query)
+    if q_len == 0:
+        return 0
+    score = 0
+    consecutive = 0
+    for i, ch in enumerate(text):
+        if ch == query[q_idx]:
+            consecutive += 1
+            score += 1 + consecutive * 2
+            if i == 0 or text[i - 1] in " -_./":
+                score += 4
+            q_idx += 1
+            if q_idx == q_len:
+                return score
+        else:
+            consecutive = 0
+    return 0
+
+
+def match_score(query: str, entry: AppEntry) -> int:
+    if not query:
+        return 1
+    if entry.name_lower == query:
+        return 1000
+    if entry.name_lower.startswith(query):
+        return 850 - len(entry.name_lower)
+    idx = entry.name_lower.find(query)
+    if idx >= 0:
+        boundary_bonus = 80 if entry.name_lower[idx - 1] in " -_./" else 0
+        return 600 + boundary_bonus - idx
+    if query in entry.search_blob:
+        return 350
+    sub_name = fuzzy_subsequence_score(query, entry.name_lower)
+    if sub_name > 0:
+        return 150 + sub_name
+    sub_all = fuzzy_subsequence_score(query, entry.search_blob)
+    if sub_all > 0:
+        return min(140, sub_all)
+    return 0
+
+
+def resolve_icon_paintable(
+    theme: Gtk.IconTheme, icon_name: str, size: int, scale: int
+) -> Gdk.Paintable | None:
+    if icon_name:
+        if os.path.isabs(icon_name) and os.path.isfile(icon_name):
+            try:
+                return Gdk.Texture.new_from_filename(icon_name)
+            except GLib.Error:
+                pass
+        else:
+            candidates = [icon_name]
+            stem, ext = os.path.splitext(icon_name)
+            if ext.lower() in (".png", ".svg", ".xpm", ".jpg", ".webp"):
+                candidates.append(stem)
+            for name in candidates:
+                if theme.has_icon(name):
+                    paintable = theme.lookup_icon(
+                        name,
+                        None,
+                        size,
+                        scale,
+                        Gtk.TextDirection.NONE,
+                        Gtk.IconLookupFlags.NONE,
+                    )
+                    if paintable is not None:
+                        return paintable
+
+    for fallback in FALLBACK_ICONS:
+        if theme.has_icon(fallback):
+            paintable = theme.lookup_icon(
+                fallback,
+                None,
+                size,
+                scale,
+                Gtk.TextDirection.NONE,
+                Gtk.IconLookupFlags.NONE,
+            )
+            if paintable is not None:
+                return paintable
+    return None
+
+
+def compute_blurred_background(
+    image_path: Path, blur_radius: float, callback: Callable[[Path | None], None]
+) -> None:
+    """Blur card wallpaper on a worker thread with disk caching."""
+
+    def worker() -> None:
+        result: Path | None = None
+        try:
+            if not image_path.is_file():
+                GLib.idle_add(callback, None)
+                return
+            stat = image_path.stat()
+            blur_val = max(0.0, float(blur_radius))
+            key = f"{image_path.resolve()}|{stat.st_mtime_ns}|{stat.st_size}|{blur_val:.1f}"
+            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
+            cached = CACHE_DIR / f"bg_{digest}.jpg"
+            if cached.is_file():
+                GLib.idle_add(callback, cached)
+                return
+
+            if blur_val <= 0.1:
+                GLib.idle_add(callback, image_path)
+                return
+
+            try:
+                from PIL import Image, ImageFilter, ImageOps
+            except ImportError:
+                GLib.idle_add(callback, image_path)
+                return
+
+            ensure_dirs()
+            with Image.open(image_path) as img:
+                img = ImageOps.exif_transpose(img).convert("RGB")
+                max_dim = 1024
+                if max(img.size) > max_dim:
+                    scale_ratio = max_dim / max(img.size)
+                    new_size = (
+                        max(1, int(img.width * scale_ratio)),
+                        max(1, int(img.height * scale_ratio)),
+                    )
+                    img = img.resize(new_size, Image.Resampling.BILINEAR)
+                    effective_radius = blur_val * scale_ratio
+                else:
+                    effective_radius = blur_val
+                blurred = img.filter(ImageFilter.GaussianBlur(radius=effective_radius))
+                tmp = cached.with_suffix(".tmp.jpg")
+                blurred.save(tmp, format="JPEG", quality=88, optimize=True)
+                tmp.replace(cached)
+            result = cached
+        except Exception as exc:
+            print(f"[launchpad] Background processing error: {exc}", file=sys.stderr)
+            result = image_path if image_path.is_file() else None
+        GLib.idle_add(callback, result)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def build_dynamic_css(cfg: dict[str, Any]) -> str:
+    """Generate runtime CSS for configurable font, radius, timings, and card background."""
+    anim_ms = max(0, int(cfg.get("animation_duration_ms", 240)))
+    close_ms = max(0, int(anim_ms * 0.72))
+    corner_radius = max(0, int(cfg.get("corner_radius", 22)))
+    icon_size = max(32, int(cfg.get("icon_size", 56)))
+    font_family = str(cfg.get("font_family", "Inter")).replace('"', "").strip() or "Inter"
+    bg = cfg.get("background", {}) if isinstance(cfg.get("background"), dict) else {}
+    mode = str(bg.get("mode", "solid")).lower()
+    value = str(bg.get("value", "")).strip().rstrip(";")
+    overlay_opacity = max(0.0, min(1.0, float(bg.get("overlay_opacity", 0.0))))
+
+    if mode == "gradient":
+        card_bg_rule = f"background-image: {value}; background-color: transparent;"
+        scrim_alpha = overlay_opacity
+    elif mode == "image":
+        card_bg_rule = "background-color: rgba(20, 22, 32, 0.78); background-image: none;"
+        scrim_alpha = overlay_opacity
+    else:  # solid (default translucent glass tint; compositor blurs only this card)
+        card_bg_rule = f"background-color: {value or 'rgba(22, 24, 34, 0.72)'}; background-image: none;"
+        scrim_alpha = overlay_opacity
+
+    tile_min_w = max(100, icon_size + 46)
+    tile_min_h = max(102, icon_size + 50)
+
+    return f"""
+.launchpad-window {{
+    font-family: "{font_family}", "SF Pro Display", "SF Pro Text", sans-serif;
+    border-radius: {corner_radius}px;
+}}
+
+.launchpad-card {{
+    border-radius: {corner_radius}px;
+    transition: opacity {anim_ms}ms cubic-bezier(0.16, 1, 0.3, 1),
+                transform {anim_ms}ms cubic-bezier(0.16, 1, 0.3, 1);
+}}
+
+.launchpad-card.closing {{
+    transition: opacity {close_ms}ms cubic-bezier(0.4, 0, 1, 1),
+                transform {close_ms}ms cubic-bezier(0.4, 0, 1, 1);
+}}
+
+.launchpad-content {{
+    transition: opacity {anim_ms}ms cubic-bezier(0.16, 1, 0.3, 1),
+                transform {anim_ms}ms cubic-bezier(0.16, 1, 0.3, 1);
+}}
+
+.launchpad-card.closing .launchpad-content {{
+    transition: opacity {close_ms}ms cubic-bezier(0.4, 0, 1, 1),
+                transform {close_ms}ms cubic-bezier(0.4, 0, 1, 1);
+}}
+
+.launchpad-card-bg {{
+    border-radius: {corner_radius}px;
+    {card_bg_rule}
+}}
+
+.launchpad-card-scrim {{
+    border-radius: {corner_radius}px;
+    background-color: rgba(10, 11, 18, {scrim_alpha:.3f});
+}}
+
+.launchpad-card-picture {{
+    border-radius: {corner_radius}px;
+}}
+
+.launchpad-search-box {{
+    border-radius: {max(10, corner_radius - 8)}px;
+}}
+
+.launchpad-tile {{
+    border-radius: {max(10, corner_radius - 8)}px;
+    min-width: {tile_min_w}px;
+    min-height: {tile_min_h}px;
+    transition: transform {max(85, int(anim_ms * 0.75))}ms cubic-bezier(0.22, 1, 0.36, 1),
+                background-color {max(85, int(anim_ms * 0.75))}ms ease,
+                border-color {max(85, int(anim_ms * 0.75))}ms ease,
+                box-shadow {max(85, int(anim_ms * 0.75))}ms ease;
+}}
+
+.launchpad-toast {{
+    border-radius: {max(8, corner_radius - 10)}px;
+    transition: opacity 150ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+"""
+
+
+class LaunchpadWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application) -> None:
+        super().__init__(application=app)
+        self.app = app
+        self.cfg: dict[str, Any] = load_config()
+        self.entries: list[AppEntry] = []
+        self.filtered: list[AppEntry] = []
+        self.page_size = 24
+        self.columns = 6
+        self.rows = 4
+        self.current_page = 0
+        self.total_pages = 1
+        self.selected_index = 0
+
+        self._page_tiles: list[list[Gtk.Button]] = []
+        self._icon_cache: dict[str, Gdk.Paintable | None] = {}
+        self._closing = False
+        self._has_been_active = False
+        self._dialog_open = False
+        self._search_timer_id: int = 0
+        self._toast_timer_id: int = 0
+        self._reload_timer_id: int = 0
+        self._bounce_timer_id: int = 0
+        self._focus_loss_timer_id: int = 0
+        self._close_timer_id: int = 0
+        self._entrance_ticks: int = 0
+        self._entrance_tick_id: int = 0
+        self._bg_request_seq = 0
+        self._app_dir_mtimes: dict[str, int] = {}
+        self._watchers: list[Gio.FileMonitor] = []
+        self._writing_config = False
+
+        self.display = Gdk.Display.get_default()
+        self.icon_theme = Gtk.IconTheme.get_for_display(self.display)
+        self.scale = max(1, int(self.get_scale_factor()))
+
+        self.static_css = Gtk.CssProvider()
+        self.dynamic_css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            self.display, self.static_css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1
+        )
+        Gtk.StyleContext.add_provider_for_display(
+            self.display, self.dynamic_css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 2
+        )
+
+        self._setup_window_and_layer_shell()
+        self._build_ui()
+        self._setup_controllers()
+        self._setup_file_watchers()
+
+        self.reload_css()
+        self.apply_background()
+        self.refresh_apps()
+
+        self.connect("map", self._on_mapped)
+        self.connect("notify::is-active", self._on_active_changed)
+
+    def _setup_window_and_layer_shell(self) -> None:
+        self.set_title("Launchpad")
+        self.set_decorated(False)
+        self.set_resizable(False)
+        self.add_css_class("launchpad-window")
+
+        # Unanchored layer-shell surface = centered floating popup card (like Fuzzel),
+        # leaving the rest of the live desktop completely sharp and untouched!
+        if Gtk4LayerShell.is_supported():
+            Gtk4LayerShell.init_for_window(self)
+            Gtk4LayerShell.set_namespace(self, "launchpad")
+            Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.OVERLAY)
+            Gtk4LayerShell.set_exclusive_zone(self, 0)
+            Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+        self._update_grid_dimensions()
+
+    def _update_grid_dimensions(self) -> None:
+        self.columns = max(3, int(self.cfg.get("grid_columns", 6)))
+        configured_rows = int(self.cfg.get("grid_rows", 4))
+        icon_size = max(32, int(self.cfg.get("icon_size", 56)))
+
+        mon_h = 1080
+        mon_w = 1920
+        monitors = self.display.get_monitors()
+        if monitors.get_n_items() > 0:
+            mon = monitors.get_item(0)
+            if mon is not None:
+                geom = mon.get_geometry()
+                mon_w, mon_h = geom.width, geom.height
+                self.scale = max(1, int(mon.get_scale_factor()))
+
+        max_cols = max(3, (mon_w - 240) // (icon_size + 58))
+        max_rows = max(2, (mon_h - 260) // (icon_size + 66))
+        self.columns = min(self.columns, max_cols)
+        self.rows = max(2, min(configured_rows, max_rows))
+        self.page_size = self.columns * self.rows
+
+    def _build_ui(self) -> None:
+        # Single rounded floating card clipped cleanly to corner_radius
+        self.card_overlay = Gtk.Overlay()
+        self.card_overlay.add_css_class("launchpad-card")
+        self.card_overlay.set_overflow(Gtk.Overflow.HIDDEN)
+        self.set_child(self.card_overlay)
+
+        # Layer 0: Base solid/gradient tint inside the card only
+        self.backdrop_box = Gtk.Box()
+        self.backdrop_box.set_hexpand(True)
+        self.backdrop_box.set_vexpand(True)
+        self.backdrop_box.set_can_target(False)
+        self.backdrop_box.add_css_class("launchpad-card-bg")
+        self.card_overlay.set_child(self.backdrop_box)
+
+        # Layer 1: Optional image background clipped inside the card only
+        self.bg_picture = Gtk.Picture()
+        self.bg_picture.set_content_fit(Gtk.ContentFit.COVER)
+        self.bg_picture.set_can_shrink(True)
+        self.bg_picture.set_hexpand(True)
+        self.bg_picture.set_vexpand(True)
+        self.bg_picture.set_can_target(False)
+        self.bg_picture.add_css_class("launchpad-card-picture")
+        self.bg_picture.set_visible(False)
+        self.card_overlay.add_overlay(self.bg_picture)
+
+        # Layer 2: Scrim tint for text contrast inside the card only
+        self.scrim_box = Gtk.Box()
+        self.scrim_box.set_hexpand(True)
+        self.scrim_box.set_vexpand(True)
+        self.scrim_box.set_can_target(False)
+        self.scrim_box.add_css_class("launchpad-card-scrim")
+        self.card_overlay.add_overlay(self.scrim_box)
+
+        # Layer 3: Foreground content (search bar, grid, pager dots)
+        self.main_vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        self.main_vbox.add_css_class("launchpad-content")
+        self.main_vbox.set_margin_top(20)
+        self.main_vbox.set_margin_bottom(18)
+        self.main_vbox.set_margin_start(24)
+        self.main_vbox.set_margin_end(24)
+        self.card_overlay.add_overlay(self.main_vbox)
+        self.card_overlay.set_measure_overlay(self.main_vbox, True)
+
+        # Top row inside card: search input + subtle theme/bg button
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        top_row.set_hexpand(True)
+
+        search_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        search_wrap.add_css_class("launchpad-search-box")
+        search_wrap.set_hexpand(True)
+
+        self.search_entry = Gtk.Entry()
+        self.search_entry.add_css_class("launchpad-search-entry")
+        self.search_entry.set_placeholder_text("Search applications…")
+        self.search_entry.set_icon_from_icon_name(
+            Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic"
+        )
+        self.search_entry.set_icon_activatable(Gtk.EntryIconPosition.PRIMARY, False)
+        self.search_entry.set_icon_activatable(Gtk.EntryIconPosition.SECONDARY, True)
+        self.search_entry.set_hexpand(True)
+        self.search_entry.connect("changed", self._on_search_changed)
+        self.search_entry.connect("icon-press", self._on_search_icon_press)
+        search_wrap.append(self.search_entry)
+        top_row.append(search_wrap)
+
+        self.bg_button = Gtk.MenuButton()
+        self.bg_button.set_icon_name("preferences-desktop-wallpaper-symbolic")
+        self.bg_button.set_tooltip_text("Background & Theme (Ctrl+B to cycle)")
+        self.bg_button.add_css_class("launchpad-icon-button")
+        self.bg_button.set_valign(Gtk.Align.CENTER)
+        self.bg_button.set_cursor_from_name("pointer")
+
+        self.bg_popover = Gtk.Popover()
+        self.bg_popover.add_css_class("launchpad-popover")
+        self.bg_popover.set_has_arrow(False)
+        self.bg_popover.set_offset(0, 6)
+        self.bg_button.set_popover(self.bg_popover)
+        self._rebuild_bg_popover()
+        top_row.append(self.bg_button)
+
+        self.main_vbox.append(top_row)
+
+        # Icon grid stack
+        self.grid_stack = Gtk.Stack()
+        self.grid_stack.set_hhomogeneous(True)
+        self.grid_stack.set_vhomogeneous(True)
+        self.grid_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self._sync_stack_transition()
+        self.main_vbox.append(self.grid_stack)
+
+        # Empty search state
+        self.empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.empty_box.set_halign(Gtk.Align.CENTER)
+        self.empty_box.set_valign(Gtk.Align.CENTER)
+        empty_icon = Gtk.Image.new_from_icon_name("edit-find-symbolic")
+        empty_icon.set_pixel_size(34)
+        empty_icon.add_css_class("launchpad-empty-icon")
+        empty_label = Gtk.Label(label="No matching applications")
+        empty_label.add_css_class("launchpad-empty-label")
+        self.empty_box.append(empty_icon)
+        self.empty_box.append(empty_label)
+        self.grid_stack.add_named(self.empty_box, "empty")
+
+        # Bottom pagination dots (inside the card)
+        self.dots_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.dots_box.set_halign(Gtk.Align.CENTER)
+        self.dots_box.set_valign(Gtk.Align.CENTER)
+        self.dots_box.add_css_class("launchpad-dots")
+        self.main_vbox.append(self.dots_box)
+
+        # Ephemeral toast pill (bottom-right of card)
+        self.toast_label = Gtk.Label()
+        self.toast_label.add_css_class("launchpad-toast")
+        self.toast_label.set_halign(Gtk.Align.END)
+        self.toast_label.set_valign(Gtk.Align.END)
+        self.toast_label.set_margin_end(18)
+        self.toast_label.set_margin_bottom(14)
+        self.toast_label.set_can_target(False)
+        self.toast_label.set_visible(False)
+        self.card_overlay.add_overlay(self.toast_label)
+
+    def _rebuild_bg_popover(self) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.set_margin_top(6)
+        box.set_margin_bottom(6)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+
+        header = Gtk.Label(label="Card Background")
+        header.set_xalign(0.0)
+        header.add_css_class("launchpad-popover-title")
+        box.append(header)
+
+        presets = self.cfg.get("presets", [])
+        current_bg = self.cfg.get("background", {})
+        if isinstance(presets, list):
+            for idx, preset in enumerate(presets):
+                if not isinstance(preset, dict):
+                    continue
+                name = str(preset.get("name", f"Preset {idx + 1}"))
+                mode = str(preset.get("mode", "solid"))
+                btn = Gtk.Button()
+                btn.add_css_class("launchpad-popover-item")
+                btn.set_cursor_from_name("pointer")
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                lbl = Gtk.Label(label=name)
+                lbl.set_xalign(0.0)
+                lbl.set_hexpand(True)
+                tag = Gtk.Label(label=mode)
+                tag.add_css_class("launchpad-popover-tag")
+                row.append(lbl)
+                row.append(tag)
+                btn.set_child(row)
+                if (
+                    preset.get("mode") == current_bg.get("mode")
+                    and preset.get("value") == current_bg.get("value")
+                ):
+                    btn.add_css_class("active")
+                btn.connect("clicked", self._on_preset_clicked, idx)
+                box.append(btn)
+
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        sep.add_css_class("launchpad-popover-sep")
+        box.append(sep)
+
+        pick_btn = Gtk.Button(label="Choose Image…")
+        pick_btn.add_css_class("launchpad-popover-item")
+        pick_btn.set_cursor_from_name("pointer")
+        pick_btn.connect("clicked", self._on_pick_image_clicked)
+        box.append(pick_btn)
+
+        reload_btn = Gtk.Button(label="Reload Config & CSS")
+        reload_btn.add_css_class("launchpad-popover-item")
+        reload_btn.set_cursor_from_name("pointer")
+        reload_btn.connect("clicked", self._on_reload_clicked)
+        box.append(reload_btn)
+
+        self.bg_popover.set_child(box)
+
+    def _setup_controllers(self) -> None:
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        scroll_ctrl = Gtk.EventControllerScroll.new(
+            Gtk.EventControllerScrollFlags.VERTICAL
+            | Gtk.EventControllerScrollFlags.DISCRETE
+        )
+        scroll_ctrl.connect("scroll", self._on_scroll)
+        self.main_vbox.add_controller(scroll_ctrl)
+
+    def _setup_file_watchers(self) -> None:
+        for path in (CONFIG_FILE, STYLE_FILE):
+            try:
+                gfile = Gio.File.new_for_path(str(path))
+                mon = gfile.monitor_file(Gio.FileMonitorFlags.NONE, None)
+                mon.connect("changed", self._on_config_file_changed)
+                self._watchers.append(mon)
+            except GLib.Error:
+                pass
+
+    def _on_config_file_changed(
+        self,
+        _monitor: Gio.FileMonitor,
+        file: Gio.File,
+        _other_file: Gio.File | None,
+        event_type: Gio.FileMonitorEvent,
+    ) -> None:
+        if self._writing_config:
+            return
+        if event_type not in (
+            Gio.FileMonitorEvent.CHANGES_DONE_HINT,
+            Gio.FileMonitorEvent.CREATED,
+        ):
+            return
+        if self._reload_timer_id:
+            GLib.source_remove(self._reload_timer_id)
+        name = file.get_basename()
+
+        def do_reload() -> bool:
+            self._reload_timer_id = 0
+            if name == "style.css":
+                self.reload_css()
+                self.show_toast("Style reloaded")
+            else:
+                self.reload_all()
+                self.show_toast("Config reloaded")
+            return False
+
+        self._reload_timer_id = GLib.timeout_add(140, do_reload)
+
+    def _sync_stack_transition(self) -> None:
+        anim_ms = max(0, int(self.cfg.get("animation_duration_ms", 160)))
+        self.grid_stack.set_transition_duration(anim_ms)
+
+    def _search_has_focus(self) -> bool:
+        delegate = self.search_entry.get_delegate()
+        return bool(
+            self.search_entry.has_focus()
+            or self.search_entry.is_focus()
+            or (delegate is not None and delegate.has_focus())
+        )
+
+    def _focus_search(self) -> None:
+        if not self._search_has_focus():
+            self.search_entry.grab_focus_without_selecting()
+            pos = len(self.search_entry.get_text())
+            self.search_entry.set_position(pos)
+
+    def _snapshot_app_dir_mtimes(self) -> dict[str, int]:
+        mtimes: dict[str, int] = {}
+        for d in get_application_dirs():
+            try:
+                mtimes[str(d)] = d.stat().st_mtime_ns
+            except OSError:
+                pass
+        return mtimes
+
+    def refresh_apps_if_changed(self) -> None:
+        current = self._snapshot_app_dir_mtimes()
+        if current != self._app_dir_mtimes:
+            self._app_dir_mtimes = current
+            self.refresh_apps()
+
+    def show_animated(self) -> None:
+        """Instant reveal — MangoWM compositor animates zoom+fade like Fuzzel."""
+        if self._focus_loss_timer_id:
+            GLib.source_remove(self._focus_loss_timer_id)
+            self._focus_loss_timer_id = 0
+
+        self._closing = False
+        self._has_been_active = False
+        self.bg_popover.popdown()
+        self.card_overlay.add_css_class("open")
+
+        self.refresh_apps_if_changed()
+        if self.search_entry.get_text():
+            self.search_entry.set_text("")
+            if self._search_timer_id:
+                GLib.source_remove(self._search_timer_id)
+                self._search_timer_id = 0
+            self._apply_filter("")
+        elif self.current_page != 0 or self.selected_index != 0:
+            self.selected_index = 0
+            self._set_page(0, move_selection=False)
+            self._update_selection_highlight()
+
+        self.set_visible(True)
+        self.present()
+        self._focus_search()
+
+    def _on_mapped(self, _widget: Gtk.Widget) -> None:
+        self.card_overlay.add_css_class("open")
+        self._focus_search()
+
+    def _on_active_changed(self, _window: Gtk.Window, _pspec: Any) -> None:
+        if self.is_active():
+            self._has_been_active = True
+            if self._focus_loss_timer_id:
+                GLib.source_remove(self._focus_loss_timer_id)
+                self._focus_loss_timer_id = 0
+            return
+        if (
+            self._has_been_active
+            and bool(self.cfg.get("close_on_focus_loss", True))
+            and not self._dialog_open
+            and not self.bg_popover.get_visible()
+            and not self._closing
+        ):
+            if self._focus_loss_timer_id:
+                GLib.source_remove(self._focus_loss_timer_id)
+
+            def confirm_close() -> bool:
+                self._focus_loss_timer_id = 0
+                if (
+                    not self.is_active()
+                    and not self._dialog_open
+                    and not self.bg_popover.get_visible()
+                    and not self._closing
+                ):
+                    self.animate_close()
+                return False
+
+            self._focus_loss_timer_id = GLib.timeout_add(200, confirm_close)
+
+    def animate_close(self, quit_app: bool = False) -> None:
+        """Unmap immediately so MangoWM zooms & fades the whole surface like Fuzzel."""
+        if self._focus_loss_timer_id:
+            GLib.source_remove(self._focus_loss_timer_id)
+            self._focus_loss_timer_id = 0
+        self._closing = True
+        self.bg_popover.popdown()
+        self.set_visible(False)
+        self._has_been_active = False
+        self._closing = False
+        if quit_app:
+            self.app.shutdown_daemon()
+
+    def reload_css(self) -> None:
+        if STYLE_FILE.is_file():
+            try:
+                self.static_css.load_from_path(str(STYLE_FILE))
+            except GLib.Error as exc:
+                print(f"[launchpad] CSS error in style.css: {exc}", file=sys.stderr)
+        dynamic = build_dynamic_css(self.cfg)
+        self.dynamic_css.load_from_string(dynamic)
+        self._sync_stack_transition()
+
+    def reload_all(self) -> None:
+        prev_icon_size = int(self.cfg.get("icon_size", 56))
+        prev_cols = self.columns
+        prev_rows = self.rows
+        self.cfg = load_config()
+        self._update_grid_dimensions()
+        self.reload_css()
+        self.apply_background()
+        self._rebuild_bg_popover()
+        if (
+            int(self.cfg.get("icon_size", 56)) != prev_icon_size
+            or self.columns != prev_cols
+            or self.rows != prev_rows
+        ):
+            self._icon_cache.clear()
+            self._rebuild_pages()
+
+    def apply_background(self) -> None:
+        self._bg_request_seq += 1
+        req_id = self._bg_request_seq
+        bg = self.cfg.get("background", {}) if isinstance(self.cfg.get("background"), dict) else {}
+        mode = str(bg.get("mode", "solid")).lower()
+        value = str(bg.get("value", "")).strip()
+        blur_radius = float(bg.get("blur_radius", 0))
+
+        if mode != "image" or not value:
+            self.bg_picture.set_paintable(None)
+            self.bg_picture.set_visible(False)
+            return
+
+        image_path = expand_path(value)
+        if not image_path.is_file():
+            self.bg_picture.set_paintable(None)
+            self.bg_picture.set_visible(False)
+            return
+
+        def on_ready(result_path: Path | None) -> bool:
+            if req_id != self._bg_request_seq or self._closing:
+                return False
+            if result_path is None or not result_path.is_file():
+                self.bg_picture.set_visible(False)
+                return False
+            try:
+                texture = Gdk.Texture.new_from_filename(str(result_path))
+                self.bg_picture.set_paintable(texture)
+                self.bg_picture.set_visible(True)
+            except GLib.Error as exc:
+                print(f"[launchpad] Texture load failed: {exc}", file=sys.stderr)
+                self.bg_picture.set_visible(False)
+            return False
+
+        compute_blurred_background(image_path, blur_radius, on_ready)
+
+    def cycle_background_preset(self) -> None:
+        presets = self.cfg.get("presets", [])
+        if not isinstance(presets, list) or not presets:
+            self.show_toast("No presets configured")
+            return
+        cur = self.cfg.get("background", {})
+        cur_idx = -1
+        for i, p in enumerate(presets):
+            if (
+                isinstance(p, dict)
+                and p.get("mode") == cur.get("mode")
+                and p.get("value") == cur.get("value")
+            ):
+                cur_idx = i
+                break
+        next_idx = (cur_idx + 1) % len(presets)
+        self.apply_preset(next_idx)
+
+    def apply_preset(self, index: int) -> None:
+        presets = self.cfg.get("presets", [])
+        if not isinstance(presets, list) or not (0 <= index < len(presets)):
+            return
+        preset = presets[index]
+        if not isinstance(preset, dict):
+            return
+        bg_new: dict[str, Any] = {
+            "mode": str(preset.get("mode", "solid")),
+            "value": str(preset.get("value", "")),
+            "blur_radius": float(preset.get("blur_radius", 0)),
+            "overlay_opacity": float(preset.get("overlay_opacity", 0.0)),
+        }
+        self._persist_background(bg_new, label=str(preset.get("name", f"Preset {index + 1}")))
+
+    def _persist_background(self, bg_new: dict[str, Any], label: str) -> None:
+        self.cfg["background"] = bg_new
+        self._writing_config = True
+        try:
+            save_config(self.cfg)
+        finally:
+            GLib.timeout_add(300, self._clear_writing_flag)
+        self.reload_css()
+        self.apply_background()
+        self._rebuild_bg_popover()
+        self.show_toast(label)
+
+    def _clear_writing_flag(self) -> bool:
+        self._writing_config = False
+        return False
+
+    def open_background_picker(self) -> None:
+        self.bg_popover.popdown()
+        dialog = Gtk.FileDialog()
+        dialog.set_title("Choose Launchpad Card Background")
+        img_filter = Gtk.FileFilter()
+        img_filter.set_name("Images (PNG, JPG, WebP)")
+        for pattern in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp"):
+            img_filter.add_pattern(pattern)
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(img_filter)
+        dialog.set_filters(filters)
+        if BACKGROUNDS_DIR.is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(str(BACKGROUNDS_DIR)))
+
+        self._dialog_open = True
+        dialog.open(self, None, self._on_bg_file_chosen)
+
+    def _on_bg_file_chosen(self, dialog: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+        self._dialog_open = False
+        try:
+            gfile = dialog.open_finish(res)
+        except GLib.Error:
+            self._focus_search()
+            return
+        if gfile is None:
+            return
+        path = gfile.get_path()
+        if not path:
+            return
+        home_str = str(Path.home())
+        display_path = path.replace(home_str, "~", 1) if path.startswith(home_str) else path
+        cur_bg = self.cfg.get("background", {})
+        bg_new = {
+            "mode": "image",
+            "value": display_path,
+            "blur_radius": float(cur_bg.get("blur_radius", 18) or 18),
+            "overlay_opacity": 0.42,
+        }
+        self._persist_background(bg_new, label=Path(path).name)
+        self._focus_search()
+
+    def show_toast(self, message: str) -> None:
+        if self._toast_timer_id:
+            GLib.source_remove(self._toast_timer_id)
+        self.toast_label.set_text(message)
+        self.toast_label.set_visible(True)
+        self.toast_label.add_css_class("visible")
+
+        def hide_toast() -> bool:
+            self._toast_timer_id = 0
+            self.toast_label.remove_css_class("visible")
+            GLib.timeout_add(180, self._finalize_hide_toast)
+            return False
+
+        self._toast_timer_id = GLib.timeout_add(1300, hide_toast)
+
+    def _finalize_hide_toast(self) -> bool:
+        if not self.toast_label.has_css_class("visible"):
+            self.toast_label.set_visible(False)
+        return False
+
+    def refresh_apps(self) -> None:
+        self._app_dir_mtimes = self._snapshot_app_dir_mtimes()
+        self.entries = scan_desktop_entries()
+        self._apply_filter(self.search_entry.get_text())
+
+    def _get_cached_icon(self, icon_name: str, size: int) -> Gdk.Paintable | None:
+        key = f"{icon_name}:{size}:{self.scale}"
+        if key not in self._icon_cache:
+            self._icon_cache[key] = resolve_icon_paintable(
+                self.icon_theme, icon_name, size, self.scale
+            )
+        return self._icon_cache[key]
+
+    def _apply_filter(self, raw_query: str) -> None:
+        query = raw_query.strip().casefold()
+        if not query:
+            self.filtered = list(self.entries)
+        else:
+            scored: list[tuple[int, str, AppEntry]] = []
+            for entry in self.entries:
+                score = match_score(query, entry)
+                if score > 0:
+                    scored.append((-score, entry.name_lower, entry))
+            scored.sort(key=lambda item: (item[0], item[1]))
+            self.filtered = [item[2] for item in scored]
+
+        self.selected_index = 0
+        self.current_page = 0
+        self._rebuild_pages()
+
+        has_text = bool(raw_query)
+        self.search_entry.set_icon_from_icon_name(
+            Gtk.EntryIconPosition.SECONDARY,
+            "edit-clear-symbolic" if has_text else None,
+        )
+
+    def _rebuild_pages(self) -> None:
+        child = self.grid_stack.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            if child is not self.empty_box:
+                self.grid_stack.remove(child)
+            child = nxt
+        self._page_tiles.clear()
+
+        if not self.filtered:
+            self.total_pages = 1
+            self.current_page = 0
+            self.grid_stack.set_visible_child_name("empty")
+            self._rebuild_dots()
+            return
+
+        icon_size = max(32, int(self.cfg.get("icon_size", 56)))
+        self.total_pages = (len(self.filtered) + self.page_size - 1) // self.page_size
+
+        for p_idx in range(self.total_pages):
+            grid = Gtk.Grid()
+            grid.set_column_spacing(10)
+            grid.set_row_spacing(10)
+            grid.set_column_homogeneous(True)
+            grid.set_row_homogeneous(True)
+            grid.set_halign(Gtk.Align.CENTER)
+            grid.set_valign(Gtk.Align.CENTER)
+            grid.add_css_class("launchpad-grid")
+
+            start = p_idx * self.page_size
+            chunk = self.filtered[start : start + self.page_size]
+            page_buttons: list[Gtk.Button] = []
+
+            for local_i, entry in enumerate(chunk):
+                row = local_i // self.columns
+                col = local_i % self.columns
+                btn = self._create_app_tile(entry, start + local_i, icon_size)
+                grid.attach(btn, col, row, 1, 1)
+                page_buttons.append(btn)
+
+            # Keep card width steady on sparse search results
+            if p_idx == 0 and len(chunk) < self.columns:
+                for col in range(len(chunk), self.columns):
+                    spacer = Gtk.Box()
+                    spacer.set_visible(False)
+                    grid.attach(spacer, col, 0, 1, 1)
+
+            self._page_tiles.append(page_buttons)
+            self.grid_stack.add_named(grid, f"page-{p_idx}")
+
+        self.current_page = min(self.current_page, self.total_pages - 1)
+        self.grid_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.grid_stack.set_visible_child_name(f"page-{self.current_page}")
+        self._rebuild_dots()
+        self._update_selection_highlight()
+
+    def _create_app_tile(
+        self, entry: AppEntry, global_index: int, icon_size: int
+    ) -> Gtk.Button:
+        btn = Gtk.Button()
+        btn.add_css_class("launchpad-tile")
+        btn.set_has_frame(False)
+        btn.set_can_focus(False)
+        btn.set_cursor_from_name("pointer")
+        if entry.comment:
+            btn.set_tooltip_text(f"{entry.name} — {entry.comment}")
+        else:
+            btn.set_tooltip_text(entry.name)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        vbox.set_halign(Gtk.Align.CENTER)
+        vbox.set_valign(Gtk.Align.CENTER)
+
+        img = Gtk.Image()
+        paintable = self._get_cached_icon(entry.icon, icon_size)
+        if paintable is not None:
+            img.set_from_paintable(paintable)
+        else:
+            img.set_from_icon_name("application-x-executable")
+        img.set_pixel_size(icon_size)
+        img.add_css_class("launchpad-tile-icon")
+
+        lbl = Gtk.Label(label=entry.name)
+        lbl.add_css_class("launchpad-tile-label")
+        lbl.set_max_width_chars(12)
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl.set_lines(2)
+        lbl.set_wrap(True)
+        lbl.set_wrap_mode(Pango.WrapMode.WORD)
+        lbl.set_justify(Gtk.Justification.CENTER)
+        lbl.set_halign(Gtk.Align.CENTER)
+
+        vbox.append(img)
+        vbox.append(lbl)
+        btn.set_child(vbox)
+
+        btn.connect("clicked", self._on_tile_clicked, global_index)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._on_tile_hover, global_index)
+        btn.add_controller(motion)
+
+        return btn
+
+    def _rebuild_dots(self) -> None:
+        child = self.dots_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.dots_box.remove(child)
+            child = nxt
+
+        if self.total_pages <= 1:
+            self.dots_box.set_visible(False)
+            return
+
+        self.dots_box.set_visible(True)
+        for p_idx in range(self.total_pages):
+            dot = Gtk.Box()
+            dot.set_size_request(20 if p_idx == self.current_page else 8, 8)
+            dot.set_valign(Gtk.Align.CENTER)
+            dot.add_css_class("launchpad-dot")
+            if p_idx == self.current_page:
+                dot.add_css_class("active")
+            dot.set_cursor_from_name("pointer")
+            dot.set_tooltip_text(f"Page {p_idx + 1} of {self.total_pages}")
+            click = Gtk.GestureClick()
+            click.connect("pressed", self._on_dot_pressed, p_idx)
+            dot.add_controller(click)
+            self.dots_box.append(dot)
+
+    def _update_selection_highlight(self) -> None:
+        for p_idx, page_btns in enumerate(self._page_tiles):
+            for local_i, btn in enumerate(page_btns):
+                g_idx = p_idx * self.page_size + local_i
+                if g_idx == self.selected_index:
+                    btn.add_css_class("selected")
+                else:
+                    btn.remove_css_class("selected")
+
+    def _set_page(self, target_page: int, move_selection: bool = True) -> None:
+        if self.total_pages <= 1:
+            return
+        target_page = target_page % self.total_pages
+        if target_page == self.current_page:
+            return
+        forward = (target_page > self.current_page) or (
+            self.current_page == self.total_pages - 1 and target_page == 0
+        )
+        self.grid_stack.set_transition_type(
+            Gtk.StackTransitionType.SLIDE_LEFT if forward else Gtk.StackTransitionType.SLIDE_RIGHT
+        )
+        self.current_page = target_page
+        self.grid_stack.set_visible_child_name(f"page-{target_page}")
+
+        if move_selection and self.filtered:
+            start = target_page * self.page_size
+            local = min(
+                self.selected_index % self.page_size,
+                len(self._page_tiles[target_page]) - 1,
+            )
+            self.selected_index = start + max(0, local)
+            self._update_selection_highlight()
+
+        dot = self.dots_box.get_first_child()
+        idx = 0
+        while dot is not None:
+            if idx == self.current_page:
+                dot.add_css_class("active")
+                dot.set_size_request(20, 8)
+            else:
+                dot.remove_css_class("active")
+                dot.set_size_request(8, 8)
+            dot = dot.get_next_sibling()
+            idx += 1
+
+    def _trigger_bounce(self, direction: str) -> None:
+        if self._bounce_timer_id:
+            GLib.source_remove(self._bounce_timer_id)
+            self._bounce_timer_id = 0
+        bounce_classes = ("bounce-up", "bounce-down", "bounce-left", "bounce-right")
+        for cls in bounce_classes:
+            self.grid_stack.remove_css_class(cls)
+        target_cls = f"bounce-{direction}"
+        self.grid_stack.add_css_class(target_cls)
+
+        def release_bounce() -> bool:
+            self._bounce_timer_id = 0
+            self.grid_stack.remove_css_class(target_cls)
+            return False
+
+        self._bounce_timer_id = GLib.timeout_add(95, release_bounce)
+
+    def _move_selection_dir(self, direction: str) -> None:
+        if not self.filtered:
+            self._trigger_bounce(direction)
+            return
+
+        total = len(self.filtered)
+        page_start = self.current_page * self.page_size
+        page_count = min(self.page_size, total - page_start)
+        local_idx = self.selected_index - page_start
+        row = local_idx // self.columns
+        col = local_idx % self.columns
+        max_row_on_page = (page_count - 1) // self.columns
+
+        if direction == "right":
+            if self.selected_index >= total - 1:
+                self._trigger_bounce("right")
+                return
+            new_idx = self.selected_index + 1
+        elif direction == "left":
+            if self.selected_index <= 0:
+                self._trigger_bounce("left")
+                return
+            new_idx = self.selected_index - 1
+        elif direction == "down":
+            if row >= max_row_on_page:
+                # At the bottom row of the grid -> bounce back smoothly
+                self._trigger_bounce("down")
+                return
+            target_local = min(page_count - 1, local_idx + self.columns)
+            new_idx = page_start + target_local
+        elif direction == "up":
+            if row <= 0:
+                # At the top row of the grid -> bounce back smoothly
+                self._trigger_bounce("up")
+                return
+            new_idx = self.selected_index - self.columns
+        else:
+            return
+
+        if new_idx == self.selected_index:
+            self._trigger_bounce(direction)
+            return
+
+        self.selected_index = new_idx
+        target_page = new_idx // self.page_size
+        if target_page != self.current_page:
+            self._set_page(target_page, move_selection=False)
+        self._update_selection_highlight()
+
+    def _launch_index(self, index: int) -> None:
+        if 0 <= index < len(self.filtered):
+            entry = self.filtered[index]
+            if launch_app(entry):
+                self.animate_close()
+
+    def _on_search_changed(self, entry: Gtk.Entry) -> None:
+        if self._search_timer_id:
+            GLib.source_remove(self._search_timer_id)
+        text = entry.get_text()
+        self._search_timer_id = GLib.timeout_add(
+            20, lambda: self._run_debounced_filter(text)
+        )
+
+    def _run_debounced_filter(self, text: str) -> bool:
+        self._search_timer_id = 0
+        self._apply_filter(text)
+        return False
+
+    def _on_search_icon_press(
+        self, entry: Gtk.Entry, pos: Gtk.EntryIconPosition
+    ) -> None:
+        if pos == Gtk.EntryIconPosition.SECONDARY:
+            entry.set_text("")
+            self._focus_search()
+
+    def _on_tile_clicked(self, _btn: Gtk.Button, global_index: int) -> None:
+        self._launch_index(global_index)
+
+    def _on_tile_hover(
+        self, _ctrl: Gtk.EventControllerMotion, _x: float, _y: float, global_index: int
+    ) -> None:
+        if global_index != self.selected_index:
+            self.selected_index = global_index
+            self._update_selection_highlight()
+
+    def _on_dot_pressed(
+        self, _gesture: Gtk.GestureClick, _n_press: int, _x: float, _y: float, page_index: int
+    ) -> None:
+        self._set_page(page_index, move_selection=True)
+        self._focus_search()
+
+    def _on_preset_clicked(self, _btn: Gtk.Button, index: int) -> None:
+        self.bg_popover.popdown()
+        self.apply_preset(index)
+        self._focus_search()
+
+    def _on_pick_image_clicked(self, _btn: Gtk.Button) -> None:
+        self.open_background_picker()
+
+    def _on_reload_clicked(self, _btn: Gtk.Button) -> None:
+        self.bg_popover.popdown()
+        self.reload_all()
+        self.show_toast("Reloaded")
+        self._focus_search()
+
+    def _on_scroll(
+        self, _ctrl: Gtk.EventControllerScroll, _dx: float, dy: float
+    ) -> bool:
+        if dy > 0:
+            self._set_page(self.current_page + 1)
+            return True
+        if dy < 0:
+            self._set_page(self.current_page - 1)
+            return True
+        return False
+
+    def _on_key_pressed(
+        self,
+        _ctrl: Gtk.EventControllerKey,
+        keyval: int,
+        _keycode: int,
+        state: Gdk.ModifierType,
+    ) -> bool:
+        ctrl_held = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        shift_held = bool(state & Gdk.ModifierType.SHIFT_MASK)
+
+        if keyval == Gdk.KEY_Escape:
+            if self.bg_popover.get_visible():
+                self.bg_popover.popdown()
+                return True
+            self.animate_close()
+            return True
+
+        if ctrl_held and keyval in (Gdk.KEY_b, Gdk.KEY_B):
+            if shift_held:
+                self.open_background_picker()
+            else:
+                self.cycle_background_preset()
+            return True
+
+        if ctrl_held and keyval in (Gdk.KEY_r, Gdk.KEY_R):
+            self.reload_all()
+            self.show_toast("Reloaded")
+            return True
+
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self._launch_index(self.selected_index)
+            return True
+
+        if keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
+            direction = -1 if (shift_held or keyval == Gdk.KEY_ISO_Left_Tab) else 1
+            self._set_page(self.current_page + direction)
+            return True
+
+        if keyval == Gdk.KEY_Page_Down:
+            self._set_page(self.current_page + 1)
+            return True
+
+        if keyval == Gdk.KEY_Page_Up:
+            self._set_page(self.current_page - 1)
+            return True
+
+        if not shift_held:
+            if keyval == Gdk.KEY_Right:
+                self._move_selection_dir("right")
+                return True
+            if keyval == Gdk.KEY_Left:
+                self._move_selection_dir("left")
+                return True
+            if keyval == Gdk.KEY_Down:
+                self._move_selection_dir("down")
+                return True
+            if keyval == Gdk.KEY_Up:
+                self._move_selection_dir("up")
+                return True
+
+        if not self._search_has_focus() and not self.bg_popover.get_visible():
+            self._focus_search()
+        return False
+
+
+class LaunchpadApp(Gtk.Application):
+    def __init__(self) -> None:
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.win: LaunchpadWindow | None = None
+        self._server_sock: socket.socket | None = None
+        self._sock_path = _get_socket_path()
+        self._held = False
+
+    def _start_ipc_server(self) -> None:
+        if self._server_sock is not None:
+            return
+        os.makedirs(os.path.dirname(self._sock_path), exist_ok=True)
+        try:
+            if os.path.exists(self._sock_path):
+                os.unlink(self._sock_path)
+        except OSError:
+            pass
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(self._sock_path)
+        try:
+            os.chmod(self._sock_path, 0o600)
+        except OSError:
+            pass
+        sock.listen(8)
+        sock.setblocking(False)
+        self._server_sock = sock
+        GLib.io_add_watch(sock.fileno(), GLib.IO_IN, self._on_ipc_accept)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._on_signal)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._on_signal)
+
+    def _on_signal(self) -> bool:
+        self.shutdown_daemon()
+        return False
+
+    def _on_ipc_accept(self, _fd: int, _cond: GLib.IOCondition) -> bool:
+        if self._server_sock is None:
+            return False
+        try:
+            conn, _ = self._server_sock.accept()
+            conn.settimeout(0.2)
+            try:
+                data = conn.recv(128).decode("utf-8", errors="ignore").strip()
+            finally:
+                conn.close()
+        except OSError:
+            return True
+        if data:
+            self._handle_command(data)
+        return True
+
+    def _ensure_window(self) -> LaunchpadWindow:
+        if self.win is None:
+            self.win = LaunchpadWindow(self)
+        return self.win
+
+    def _handle_command(self, cmd: str) -> None:
+        if cmd == "quit":
+            if self.win is not None and self.win.get_visible():
+                self.win.animate_close(quit_app=True)
+            else:
+                self.shutdown_daemon()
+            return
+        if cmd == "reload":
+            win = self._ensure_window()
+            win.reload_all()
+            if win.get_visible():
+                win.show_toast("Reloaded")
+            return
+        if cmd == "next-bg":
+            win = self._ensure_window()
+            win.cycle_background_preset()
+            return
+        if cmd == "hide":
+            if self.win is not None and self.win.get_visible():
+                self.win.animate_close(quit_app=False)
+            return
+        if cmd == "show":
+            self._ensure_window().show_animated()
+            return
+        # Default: toggle
+        win = self._ensure_window()
+        if win.get_visible() and not win._closing:
+            win.animate_close(quit_app=False)
+        else:
+            win.show_animated()
+
+    def shutdown_daemon(self) -> None:
+        if self._server_sock is not None:
+            try:
+                self._server_sock.close()
+            except OSError:
+                pass
+            self._server_sock = None
+        try:
+            if os.path.exists(self._sock_path):
+                os.unlink(self._sock_path)
+        except OSError:
+            pass
+        if self._held:
+            self.release()
+            self._held = False
+        self.quit()
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        args = command_line.get_arguments()[1:]
+        is_remote = command_line.get_is_remote()
+
+        if not self._held:
+            self.hold()
+            self._held = True
+        self._start_ipc_server()
+
+        if "--quit" in args:
+            self._handle_command("quit")
+            return 0
+        if "--reload" in args:
+            self._handle_command("reload")
+            return 0
+        if "--next-bg" in args:
+            self._handle_command("next-bg")
+            return 0
+        if "--hide" in args:
+            self._handle_command("hide")
+            return 0
+        if "--daemon" in args:
+            # Warm up window & icons silently without displaying on screen
+            win = self._ensure_window()
+            win.set_visible(False)
+            return 0
+        if is_remote and self.win is not None:
+            self._handle_command("toggle")
+            return 0
+
+        self._ensure_window().show_animated()
+        return 0
+
+
+def main() -> int:
+    app = LaunchpadApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
