@@ -1,35 +1,52 @@
 # launchpad-l
 
-A lightweight, fast, macOS 26 Tahoe **Liquid Glass** application launcher for Wayland compositors (**MangoWM**, **SwayFX**, and other wlroots-based compositors), built with **Python 3**, **GTK4**, and **`gtk4-layer-shell`**.
+A lightweight, fast, macOS 26 Tahoe **Liquid Glass** application launcher for **Wayland** compositors and desktop environments (**MangoWM**, **Hyprland**, **Sway / SwayFX**, **Niri**, **River**, **Labwc**, **Wayfire**, **KDE Plasma**, **GNOME**, **COSMIC**, plus X11 fallback), built with **Python 3**, **GTK4**, and optional **`gtk4-layer-shell`**.
 
 No Electron, no Chromium, no WebKit — just a compact centered floating glass card that renders over your live desktop.
 
 ## Features
 
+- **Cross-Compositor Wayland Support** — Uses `gtk4-layer-shell` (`OVERLAY` + `EXCLUSIVE` keyboard mode, namespace `launchpad`) on wlroots/layer-shell compositors (**Hyprland**, **Sway / SwayFX**, **MangoWM**, **Niri**, **River**, **Labwc**, **Wayfire**), and automatically falls back to a clean undecorated centered GTK4 window on **GNOME Wayland**, **KDE Plasma**, **COSMIC**, or **X11** — even if `gtk4-layer-shell` isn't installed.
 - **Instant Toggle (`~27–38ms`)** — Runs as a warm resident daemon (`--daemon`) using an event-driven Unix domain socket (`$XDG_RUNTIME_DIR/launchpad.sock`) for near-instant open/close with 0% idle CPU.
-- **Native Compositor Zoom** — Maps/unmaps immediately on open/close so MangoWM (`layer_rule=animation_type_open/close:zoom`) animates the glass card, blur, and shadow together like Fuzzel.
-- **macOS-Style App Folders** — Group apps into frosted 2×2 mini-icon squircle folders persisted in `~/.config/launchpad/layout.json`. Click or press `Enter` to open an in-card glass folder overlay with inline renaming and one-click ungrouping. Search automatically flattens folders so every app stays findable.
-- **Right-Click Context Menu** — Open, **Pin to Top / Unpin**, **New Folder / Move to Folder / Remove from Folder**, **Copy Command**, and **Hide App** (restorable from the top-right menu).
+- **Native Compositor Animations** — Maps/unmaps immediately on open/close so compositor rules (MangoWM `zoom`, Hyprland `popin`, SwayFX blur, etc.) animate the glass card, blur, and shadow smoothly as one surface.
+- **macOS-Style App Folders** — Group apps into frosted 2×2 mini-icon squircle folders persisted in `~/.config/launchpad/layout.json`. Click or press `Enter` to open an in-card glass folder overlay with inline **title editing** and one-click **Ungroup**. Search automatically flattens folders so every app stays findable.
+- **Right-Click Context Menu** — **Open**, **Pin to Top / Unpin**, **New Folder / Move to Folder / Remove from Folder**, **Copy Command**, and **Hide App** (restorable from the top-right menu).
 - **Frecency / Usage Ranking** — Tracks launch counts and recency in `~/.local/share/launchpad/usage.json`. Search automatically boosts frequently/recently used apps, and the top-right menu toggles between **Alphabetical** and **Most Used** grid sorting (`"sort_mode"` in `config.json`).
-- **Two-Finger Horizontal & Vertical Swipe Paging** — Supports smooth touchpad horizontal/vertical scrolling with debounced cooldown so one swipe flips exactly one page.
-- **XDG Desktop Scanner** — Parses `.desktop` files across `/usr/share/applications`, `/usr/local/share/applications`, Flatpak exports, and `~/.local/share/applications` with proper override precedence, `NoDisplay`/`Hidden` filtering, `TryExec` validation, and `Exec=` field-code stripping (`%u`, `%U`, `%f`, `%F`, `%i`, `%c`, `%k`, etc.).
-- **High-Res Icon Resolution** — Uses GTK4's active `IconTheme` (works great with MacTahoe / WhiteSur / Papirus) with automatic fallbacks.
-- **3 Card Background Modes** — `solid` (translucent frosted glass), `gradient` (CSS linear/radial gradient), or `image` (async Pillow Gaussian blur cached in `~/.cache/launchpad/`). Switch presets with `Ctrl+B`, pick an image with `Ctrl+Shift+B`, or use the top-right switcher popover.
+- **Two-Finger Horizontal & Vertical Swipe Paging** — Smooth touchpad horizontal/vertical scrolling with debounced cooldown so one swipe flips exactly one page.
+- **XDG Desktop Scanner** — Parses `.desktop` files across `/usr/share/applications`, `/usr/local/share/applications`, Flatpak exports, and `~/.local/share/applications` with proper override precedence, `NoDisplay`/`Hidden` filtering, `TryExec` validation, and `Exec=` field-code stripping.
+- **High-Res Icon Resolution** — Uses GTK4's active `IconTheme` (MacTahoe / WhiteSur / Papirus / Adwaita / Breeze) with automatic fallbacks.
+- **3 Card Background Modes** — `solid` (translucent frosted glass), `gradient` (CSS linear/radial gradient), or `image` (async Pillow Gaussian blur cached in `~/.cache/launchpad/` — ideal on compositors without blur like vanilla Sway or GNOME). Switch presets with `Ctrl+B`, pick an image with `Ctrl+Shift+B`, or use the top-right switcher popover.
 - **Live Reload** — Watches `~/.config/launchpad/config.json` and `style.css` for instant updates without restarting.
 
-## Dependencies (Fedora Linux)
+## Dependencies
 
+### Fedora Linux
 ```bash
 sudo dnf install -y gtk4 python3-gobject gtk4-layer-shell python3-pillow
-```
-
-Optional fonts:
-
-```bash
+# Optional font:
 sudo dnf install -y inter-fonts
 ```
 
-> **Note:** `launchpad` uses `#!/usr/bin/python3` intentionally so it always resolves Fedora's system PyGObject / `gtk4-layer-shell` bindings even if pyenv, uv, conda, or Homebrew Python appears earlier in `PATH`. It also preloads `libgtk4-layer-shell.so.0` via `ctypes.CDLL(..., mode=ctypes.RTLD_GLOBAL)` before importing `gi.repository.Gtk`.
+### Arch Linux
+```bash
+sudo pacman -S gtk4 python-gobject gtk4-layer-shell python-pillow
+# Optional font:
+sudo pacman -S inter-font
+```
+
+### Debian / Ubuntu
+```bash
+sudo apt install -y libgtk-4-1 python3-gi gir1.2-gtk-4.0 gir1.2-gtk4layershell-1.0 python3-pil
+# Optional font:
+sudo apt install -y fonts-inter
+```
+
+### openSUSE Tumbleweed
+```bash
+sudo zypper install gtk4 typelib-1_0-Gtk-4_0 python3-gobject libgtk4-layer-shell0 typelib-1_0-Gtk4LayerShell-1_0 python3-Pillow
+```
+
+> **Note:** `gtk4-layer-shell` is **optional** on DEs like GNOME (Mutter) — Launchpad detects it automatically and falls back cleanly without crashing. `launchpad` uses `#!/usr/bin/python3` intentionally so it resolves system PyGObject bindings even if pyenv, uv, conda, or Homebrew Python appears earlier in `PATH`.
 
 ## Installation
 
@@ -49,43 +66,93 @@ cp -n config/config.json config/style.css ~/.config/launchpad/
 
 Ensure `~/.local/bin` is on your compositor's `PATH`.
 
-## Compositor Configuration
+## Compositor & DE Configuration
 
 ### MangoWM (`~/.config/mango/config.conf`)
-
 ```conf
-# Keybinds (keep Fuzzel on Ctrl+Space if desired)
 bind=Alt,space,spawn,launchpad
-bind=Ctrl,space,spawn,fuzzel
-
-# Native compositor zoom open/close animation (matches Fuzzel)
 layer_rule=animation_type_open:zoom,layer_name:launchpad
 layer_rule=animation_type_close:zoom,layer_name:launchpad
-
-# Warm daemon on login for ~27–38ms instant toggle
 exec_once = sh -lc 'pgrep -x launchpad >/dev/null || launchpad --daemon'
 ```
 
-Reload MangoWM with `mmsg dispatch reload_config` (or `SUPER+r`).
+### Hyprland (`~/.config/hypr/hyprland.conf`)
+```ini
+bind = ALT, SPACE, exec, launchpad
+exec-once = sh -lc 'pgrep -x launchpad >/dev/null || launchpad --daemon'
 
-### SwayFX (`~/.config/sway/config`)
+layerrule = blur, launchpad
+layerrule = ignorezero, launchpad
+layerrule = ignorealpha 0.25, launchpad
+layerrule = animation popin 85%, launchpad
+```
 
+*(On Hyprland 0.53+ using the new `layerrule` block/object syntax, apply `blur = on`, `ignore_alpha = 0.25`, and `animation = popin 85%` to `match:namespace launchpad`.)*
+
+### Sway / SwayFX (`~/.config/sway/config`)
 ```swayconfig
 set $menu launchpad
 bindsym $mod+d exec $menu
-# Optional:
-# bindsym Mod1+space exec launchpad
+# Optional: bindsym Mod1+space exec launchpad
+exec_once sh -lc 'pgrep -x launchpad >/dev/null || launchpad --daemon'
 
+# SwayFX blur (omit on vanilla Sway and use the "Tahoe Wallpaper" image preset instead)
 layer_effects "launchpad" {
     blur enable;
     blur_xray disable;
 }
-
-exec_once sh -lc 'pgrep -x launchpad >/dev/null || launchpad --daemon'
 ```
 
-### Waybar (`~/.config/waybar/config.jsonc`)
+### Niri (`~/.config/niri/config.kdl`)
+```kdl
+spawn-at-startup "sh" "-lc" "pgrep -x launchpad >/dev/null || launchpad --daemon"
 
+binds {
+    Alt+Space { spawn "launchpad"; }
+}
+
+layer-rule {
+    match namespace="^launchpad$"
+    shadow {
+        on
+    }
+}
+```
+
+### River (`~/.config/river/init`)
+```sh
+riverctl spawn "sh -lc 'pgrep -x launchpad >/dev/null || launchpad --daemon'"
+riverctl map normal Alt Space spawn launchpad
+```
+
+### Labwc (`~/.config/labwc/rc.xml` & `autostart`)
+Add to `~/.config/labwc/autostart`:
+```sh
+pgrep -x launchpad >/dev/null || launchpad --daemon &
+```
+Add inside `<keyboard>` in `~/.config/labwc/rc.xml`:
+```xml
+<keybind key="A-space">
+  <action name="Execute" command="launchpad" />
+</keybind>
+```
+
+### KDE Plasma (Wayland)
+1. **System Settings → Autostart → Add Login Script/Application:** `launchpad --daemon`
+2. **System Settings → Keyboard → Shortcuts → Add New → Command or Script:**
+   - Command: `~/.local/bin/launchpad`
+   - Shortcut: `Alt+Space`
+3. *(Optional)* Use the **`Tahoe Wallpaper`** preset (`Ctrl+B`) or enable KWin blur for window title `Launchpad`.
+
+### GNOME Shell (Wayland)
+Works automatically **without** `gtk4-layer-shell` (runs as a centered undecorated modal card):
+1. Add a custom shortcut in **Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts**:
+   - Name: `Launchpad`
+   - Command: `/usr/bin/python3 /home/<you>/.local/bin/launchpad` (or `~/.local/bin/launchpad`)
+   - Shortcut: `Alt+Space`
+2. *(Optional)* Add `launchpad --daemon` to **Startup Applications** for instant toggling, and use the **`Tahoe Wallpaper`** preset (`Ctrl+B`) for built-in frosted blur.
+
+### Waybar (`~/.config/waybar/config.jsonc`)
 ```jsonc
 "custom/spotlight": {
   "format": " ",

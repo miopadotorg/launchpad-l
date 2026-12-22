@@ -62,10 +62,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 # Preload libgtk4-layer-shell BEFORE importing gi.repository.Gtk so
-# gtk4-layer-shell can interpose Wayland surface creation reliably.
+# gtk4-layer-shell can interpose Wayland surface creation on supported WMs
+# (Hyprland, Sway/SwayFX, MangoWM, Niri, River, Labwc, Wayfire). Gracefully
+# falls back to a standard centered GTK4 window on GNOME, KDE, COSMIC, or X11.
+_LAYER_SHELL_PRELOADED = False
 for _soname in ("libgtk4-layer-shell.so.0", "libgtk4-layer-shell.so"):
     try:
         ctypes.CDLL(_soname, mode=ctypes.RTLD_GLOBAL)
+        _LAYER_SHELL_PRELOADED = True
         break
     except OSError:
         continue
@@ -77,9 +81,20 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
 gi.require_version("Pango", "1.0")
-gi.require_version("Gtk4LayerShell", "1.0")
 
-from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell, Pango
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+HAS_LAYER_SHELL = False
+Gtk4LayerShell: Any = None
+if _LAYER_SHELL_PRELOADED:
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as _Gtk4LayerShell
+
+        Gtk4LayerShell = _Gtk4LayerShell
+        HAS_LAYER_SHELL = True
+    except (ValueError, ImportError):
+        Gtk4LayerShell = None
 
 APP_ID = "dev.local.launchpad"
 XDG_CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
@@ -140,11 +155,42 @@ TERMINAL_CANDIDATES = (
     "foot",
     "wezterm",
     "alacritty",
+    "cosmic-term",
     "ptyxis",
+    "kgx",
+    "konsole",
     "gnome-terminal",
     "xfce4-terminal",
+    "mate-terminal",
     "xterm",
 )
+
+
+def use_layer_shell() -> bool:
+    """Return True when gtk4-layer-shell is installed and supported by the compositor."""
+    if not HAS_LAYER_SHELL or Gtk4LayerShell is None:
+        return False
+    try:
+        return bool(Gtk4LayerShell.is_supported())
+    except Exception:
+        return False
+
+
+def detect_compositor() -> str:
+    """Best-effort detection of the running Wayland compositor or DE."""
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return "hyprland"
+    if os.environ.get("SWAYSOCK"):
+        return "sway"
+    if os.environ.get("NIRI_SOCKET"):
+        return "niri"
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    for name in ("mango", "hyprland", "sway", "river", "labwc", "wayfire", "gnome", "kde", "cosmic"):
+        if name in desktop:
+            return name
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return "wayland"
+    return "x11"
 
 
 def expand_path(raw: str) -> Path:
@@ -711,16 +757,28 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self.set_decorated(False)
         self.set_resizable(False)
         self.add_css_class("launchpad-window")
+        self.connect("close-request", self._on_close_request)
 
-        # Unanchored layer-shell surface = centered floating popup card (like Fuzzel),
-        # leaving the rest of the live desktop completely sharp and untouched!
-        if Gtk4LayerShell.is_supported():
+        # Unanchored layer-shell surface = centered floating popup card (like Fuzzel)
+        # on Hyprland, Sway/SwayFX, MangoWM, Niri, River, Labwc, Wayfire, etc.
+        # Falls back cleanly to a centered undecorated window on GNOME, KDE, COSMIC, or X11.
+        self._using_layer_shell = use_layer_shell()
+        self._compositor = detect_compositor()
+        if self._using_layer_shell:
             Gtk4LayerShell.init_for_window(self)
             Gtk4LayerShell.set_namespace(self, "launchpad")
             Gtk4LayerShell.set_layer(self, Gtk4LayerShell.Layer.OVERLAY)
             Gtk4LayerShell.set_exclusive_zone(self, 0)
             Gtk4LayerShell.set_keyboard_mode(self, Gtk4LayerShell.KeyboardMode.EXCLUSIVE)
+            if hasattr(Gtk4LayerShell, "set_respect_close"):
+                Gtk4LayerShell.set_respect_close(self, True)
+        else:
+            self.set_modal(True)
         self._update_grid_dimensions()
+
+    def _on_close_request(self, _window: Gtk.Window) -> bool:
+        self.animate_close(quit_app=False)
+        return True
 
     def _update_grid_dimensions(self) -> None:
         self.columns = max(3, int(self.cfg.get("grid_columns", 6)))
