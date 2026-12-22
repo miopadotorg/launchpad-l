@@ -108,6 +108,7 @@ LAYOUT_FILE = CONFIG_DIR / "layout.json"
 BACKGROUNDS_DIR = CONFIG_DIR / "backgrounds"
 CACHE_DIR = XDG_CACHE_HOME / "launchpad"
 USAGE_FILE = XDG_DATA_HOME / "launchpad" / "usage.json"
+SYSTEM_DATA_DIR = Path("/usr/share/launchpad-l")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "grid_columns": 6,
@@ -217,8 +218,15 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
 def load_config() -> dict[str, Any]:
     ensure_dirs()
     if not CONFIG_FILE.exists():
-        save_config(DEFAULT_CONFIG)
-        return json.loads(json.dumps(DEFAULT_CONFIG))
+        sys_cfg = SYSTEM_DATA_DIR / "config.json"
+        if sys_cfg.is_file():
+            try:
+                shutil.copy2(sys_cfg, CONFIG_FILE)
+            except OSError:
+                save_config(DEFAULT_CONFIG)
+        else:
+            save_config(DEFAULT_CONFIG)
+            return json.loads(json.dumps(DEFAULT_CONFIG))
     try:
         raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
@@ -1268,6 +1276,14 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             self.app.shutdown_daemon()
 
     def reload_css(self) -> None:
+        if not STYLE_FILE.is_file():
+            sys_style = SYSTEM_DATA_DIR / "style.css"
+            if sys_style.is_file():
+                try:
+                    ensure_dirs()
+                    shutil.copy2(sys_style, STYLE_FILE)
+                except OSError:
+                    pass
         if STYLE_FILE.is_file():
             try:
                 self.static_css.load_from_path(str(STYLE_FILE))
