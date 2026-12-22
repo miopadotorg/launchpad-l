@@ -9,7 +9,9 @@ No Electron, no Chromium, no WebKit — just a compact centered floating glass c
 - **Cross-Compositor Wayland Support** — Uses `gtk4-layer-shell` (`OVERLAY` + `EXCLUSIVE` keyboard mode, namespace `launchpad`) on wlroots/layer-shell compositors (**Hyprland**, **Sway / SwayFX**, **MangoWM**, **Niri**, **River**, **Labwc**, **Wayfire**), and automatically falls back to a clean undecorated centered GTK4 window on **GNOME Wayland**, **KDE Plasma**, **COSMIC**, or **X11** — even if `gtk4-layer-shell` isn't installed.
 - **Instant Toggle (`~27–38ms`)** — Runs as a warm resident daemon (`--daemon`) using an event-driven Unix domain socket (`$XDG_RUNTIME_DIR/launchpad.sock`) for near-instant open/close with 0% idle CPU.
 - **Native Compositor Animations** — Maps/unmaps immediately on open/close so compositor rules (MangoWM `zoom`, Hyprland `popin`, SwayFX blur, etc.) animate the glass card, blur, and shadow smoothly as one surface.
-- **macOS-Style App Folders** — Group apps into frosted 2×2 mini-icon squircle folders persisted in `~/.config/launchpad/layout.json`. Click or press `Enter` to open an in-card glass folder overlay with inline **title editing** and one-click **Ungroup**. Search automatically flattens folders so every app stays findable.
+- **macOS-Style App Folders** — Group apps via right-click or **drag-and-drop** (drop onto a folder to add, or `Shift+drop` an app onto another app to create a folder). Click or press `Enter` to open an in-card glass folder overlay with full arrow/`Enter`/`Esc` keyboard navigation, inline title editing, and one-click **Ungroup**. Search automatically flattens folders so every app stays findable.
+- **Drag-and-Drop Reorder & Jiggle / Edit Mode (`Ctrl+E`)** — Drag any app or folder tile onto another tile to reorder persistently in `~/.config/launchpad/layout.json` (`"order"`). Press `Ctrl+E` (or click **Edit Layout** in the top-right menu) for macOS-style GPU jiggle wobble with circular **`×`** hide badges.
+- **Compact Card or Classic Fullscreen Mode** — Floats as a Fuzzel-style rounded glass card by default, or switch to **Fullscreen Mode** from the top-right menu (`"fullscreen": true` in `config.json`) for classic macOS fullscreen Launchpad.
 - **Right-Click Context Menu** — **Open**, **Pin to Top / Unpin**, **New Folder / Move to Folder / Remove from Folder**, **Copy Command**, and **Hide App** (restorable from the top-right menu).
 - **Frecency / Usage Ranking** — Tracks launch counts and recency in `~/.local/share/launchpad/usage.json`. Search automatically boosts frequently/recently used apps, and the top-right menu toggles between **Alphabetical** and **Most Used** grid sorting (`"sort_mode"` in `config.json`).
 - **Two-Finger Horizontal & Vertical Swipe Paging** — Smooth touchpad horizontal/vertical scrolling with debounced cooldown so one swipe flips exactly one page.
@@ -170,9 +172,11 @@ Works automatically **without** `gtk4-layer-shell` (runs as a centered undecorat
 | `Arrow Keys` | Navigate grid sideways across pages on the same row; bounce at edges |
 | `Shift+Left/Right` | Move text selection cursor in search bar |
 | `Tab` / `Shift+Tab` / Swipe / Scroll | Switch pages (horizontal or vertical) |
-| `Enter` | Launch selected app detached (or open folder) |
+| `Enter` | Launch selected app detached (or open folder / launch inside folder) |
+| `Drag & Drop` | Reorder tiles; drop onto folder to add; `Shift+Drop` onto app to create folder |
+| `Ctrl+E` | Toggle **Jiggle / Edit Mode** (wobble + `×` hide badges) |
 | `Right-Click` | Pin, copy command, create/move folder, rename, ungroup, hide app |
-| `Esc` | Close menu / folder overlay / Launchpad |
+| `Esc` | Close menu / folder overlay / exit Edit mode / dismiss Launchpad |
 | `Ctrl+B` | Cycle card background presets |
 | `Ctrl+Shift+B` | Pick a custom background image |
 | `Ctrl+R` | Reload `config.json` & `style.css` |

@@ -33,5 +33,6 @@
   ],
   "font_family": "Inter",
   "sort_mode": "alpha",
+  "fullscreen": false,
   "close_on_focus_loss": true
 }
