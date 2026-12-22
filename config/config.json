@@ -7,7 +7,7 @@
   "background": {
     "mode": "solid",
     "value": "rgba(22, 24, 34, 0.72)",
-    "blur_radius": 0,
+    "blur_radius": 0.0,
     "overlay_opacity": 0.0
   },
   "presets": [
@@ -32,5 +32,6 @@
     }
   ],
   "font_family": "Inter",
+  "sort_mode": "alpha",
   "close_on_focus_loss": true
 }

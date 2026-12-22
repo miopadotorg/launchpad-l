@@ -56,6 +56,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -88,8 +89,10 @@ XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "s
 CONFIG_DIR = XDG_CONFIG_HOME / "launchpad"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 STYLE_FILE = CONFIG_DIR / "style.css"
+LAYOUT_FILE = CONFIG_DIR / "layout.json"
 BACKGROUNDS_DIR = CONFIG_DIR / "backgrounds"
 CACHE_DIR = XDG_CACHE_HOME / "launchpad"
+USAGE_FILE = XDG_DATA_HOME / "launchpad" / "usage.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "grid_columns": 6,
@@ -125,6 +128,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
     ],
     "font_family": "Inter",
+    "sort_mode": "alpha",
     "close_on_focus_loss": True,
 }
 
@@ -183,6 +187,58 @@ def save_config(cfg: dict[str, Any]) -> None:
     tmp = CONFIG_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     tmp.replace(CONFIG_FILE)
+
+
+def load_json_file(path: Path, default: dict[str, Any]) -> dict[str, Any]:
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return json.loads(json.dumps(default))
+
+
+def save_json_file(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+DEFAULT_LAYOUT: dict[str, Any] = {
+    "pinned": [],
+    "hidden": [],
+    "folders": [],
+}
+
+
+def frecency_bonus(usage: dict[str, Any], desktop_id: str) -> float:
+    rec = usage.get(desktop_id)
+    if not isinstance(rec, dict):
+        return 0.0
+    count = float(rec.get("count", 0))
+    last = float(rec.get("last", 0))
+    if count <= 0:
+        return 0.0
+    age = max(0.0, time.time() - last)
+    if age < 3600:
+        recency = 60.0
+    elif age < 86400:
+        recency = 40.0
+    elif age < 86400 * 7:
+        recency = 20.0
+    else:
+        recency = 8.0
+    return recency + min(60.0, count * 8.0)
+
+
+@dataclass(slots=True)
+class FolderItem:
+    folder_id: str
+    name: str
+    apps: list[AppEntry]
 
 
 @dataclass(slots=True)
@@ -592,7 +648,14 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self.app = app
         self.cfg: dict[str, Any] = load_config()
         self.entries: list[AppEntry] = []
-        self.filtered: list[AppEntry] = []
+        self.filtered: list[AppEntry | FolderItem] = []
+        self.usage: dict[str, Any] = load_json_file(USAGE_FILE, {})
+        self.layout: dict[str, Any] = load_json_file(LAYOUT_FILE, DEFAULT_LAYOUT)
+        self._active_folder_id: str | None = None
+        self._active_popover: Gtk.Popover | None = None
+        self._scroll_accum_x: float = 0.0
+        self._scroll_accum_y: float = 0.0
+        self._scroll_cooldown_until: float = 0.0
         self.page_size = 24
         self.columns = 6
         self.rows = 4
@@ -802,6 +865,63 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self.toast_label.set_visible(False)
         self.card_overlay.add_overlay(self.toast_label)
 
+        # In-card glass folder overlay (hidden until a folder is opened)
+        self.folder_backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.folder_backdrop.add_css_class("launchpad-folder-backdrop")
+        self.folder_backdrop.set_hexpand(True)
+        self.folder_backdrop.set_vexpand(True)
+        self.folder_backdrop.set_halign(Gtk.Align.FILL)
+        self.folder_backdrop.set_valign(Gtk.Align.FILL)
+        self.folder_backdrop.set_visible(False)
+
+        folder_click = Gtk.GestureClick()
+        folder_click.set_button(1)
+        folder_click.connect("pressed", self._on_folder_backdrop_clicked)
+        self.folder_backdrop.add_controller(folder_click)
+
+        self.folder_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.folder_card.add_css_class("launchpad-folder-card")
+        self.folder_card.set_halign(Gtk.Align.CENTER)
+        self.folder_card.set_valign(Gtk.Align.CENTER)
+        self.folder_card.set_vexpand(True)
+        self.folder_card.set_size_request(520, 260)
+
+        folder_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.folder_title_entry = Gtk.Entry()
+        self.folder_title_entry.add_css_class("launchpad-folder-title")
+        self.folder_title_entry.set_hexpand(True)
+        self.folder_title_entry.connect("activate", self._on_folder_title_commit)
+        folder_header.append(self.folder_title_entry)
+
+        ungroup_btn = Gtk.Button(label="Ungroup")
+        ungroup_btn.add_css_class("launchpad-folder-action")
+        ungroup_btn.set_cursor_from_name("pointer")
+        ungroup_btn.connect("clicked", self._on_folder_ungroup_clicked)
+        folder_header.append(ungroup_btn)
+
+        close_folder_btn = Gtk.Button(label="Done")
+        close_folder_btn.add_css_class("launchpad-folder-action")
+        close_folder_btn.set_cursor_from_name("pointer")
+        close_folder_btn.connect("clicked", lambda _b: self.close_folder())
+        folder_header.append(close_folder_btn)
+        self.folder_card.append(folder_header)
+
+        self.folder_scroll = Gtk.ScrolledWindow()
+        self.folder_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.folder_scroll.set_vexpand(True)
+        self.folder_grid = Gtk.Grid()
+        self.folder_grid.set_column_spacing(10)
+        self.folder_grid.set_row_spacing(10)
+        self.folder_grid.set_column_homogeneous(True)
+        self.folder_grid.set_halign(Gtk.Align.FILL)
+        self.folder_grid.set_hexpand(True)
+        self.folder_grid.set_valign(Gtk.Align.START)
+        self.folder_scroll.set_child(self.folder_grid)
+        self.folder_card.append(self.folder_scroll)
+
+        self.folder_backdrop.append(self.folder_card)
+        self.card_overlay.add_overlay(self.folder_backdrop)
+
     def _rebuild_bg_popover(self) -> None:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.set_margin_top(6)
@@ -852,6 +972,22 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         pick_btn.connect("clicked", self._on_pick_image_clicked)
         box.append(pick_btn)
 
+        sort_mode = str(self.cfg.get("sort_mode", "alpha")).lower()
+        sort_lbl = "Sort: Most Used" if sort_mode == "frecency" else "Sort: Alphabetical"
+        sort_btn = Gtk.Button(label=sort_lbl)
+        sort_btn.add_css_class("launchpad-popover-item")
+        sort_btn.set_cursor_from_name("pointer")
+        sort_btn.connect("clicked", self._on_toggle_sort_clicked)
+        box.append(sort_btn)
+
+        hidden_list = self.layout.get("hidden", [])
+        if isinstance(hidden_list, list) and hidden_list:
+            unhide_btn = Gtk.Button(label=f"Restore Hidden Apps ({len(hidden_list)})")
+            unhide_btn.add_css_class("launchpad-popover-item")
+            unhide_btn.set_cursor_from_name("pointer")
+            unhide_btn.connect("clicked", self._on_restore_hidden_clicked)
+            box.append(unhide_btn)
+
         reload_btn = Gtk.Button(label="Reload Config & CSS")
         reload_btn.add_css_class("launchpad-popover-item")
         reload_btn.set_cursor_from_name("pointer")
@@ -867,8 +1003,7 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self.add_controller(key_ctrl)
 
         scroll_ctrl = Gtk.EventControllerScroll.new(
-            Gtk.EventControllerScrollFlags.VERTICAL
-            | Gtk.EventControllerScrollFlags.DISCRETE
+            Gtk.EventControllerScrollFlags.BOTH_AXES
         )
         scroll_ctrl.connect("scroll", self._on_scroll)
         self.main_vbox.add_controller(scroll_ctrl)
@@ -955,6 +1090,8 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self._closing = False
         self._has_been_active = False
         self.bg_popover.popdown()
+        self._close_context_menu()
+        self.close_folder()
         self.card_overlay.add_css_class("open")
 
         self.refresh_apps_if_changed()
@@ -989,6 +1126,7 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             and bool(self.cfg.get("close_on_focus_loss", True))
             and not self._dialog_open
             and not self.bg_popover.get_visible()
+            and self._active_popover is None
             and not self._closing
         ):
             if self._focus_loss_timer_id:
@@ -1014,6 +1152,8 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             self._focus_loss_timer_id = 0
         self._closing = True
         self.bg_popover.popdown()
+        self._close_context_menu()
+        self.close_folder()
         self.set_visible(False)
         self._has_been_active = False
         self._closing = False
@@ -1206,16 +1346,66 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             )
         return self._icon_cache[key]
 
+    def _save_layout(self) -> None:
+        save_json_file(LAYOUT_FILE, self.layout)
+
+    def _record_launch(self, entry: AppEntry) -> None:
+        rec = self.usage.get(entry.desktop_id)
+        count = int(rec.get("count", 0)) if isinstance(rec, dict) else 0
+        self.usage[entry.desktop_id] = {"count": count + 1, "last": time.time()}
+        try:
+            save_json_file(USAGE_FILE, self.usage)
+        except OSError:
+            pass
+
+    def _build_main_items(self) -> list[AppEntry | FolderItem]:
+        hidden = set(self.layout.get("hidden", []))
+        pinned = list(self.layout.get("pinned", []))
+        folders_cfg = self.layout.get("folders", [])
+        by_id = {e.desktop_id: e for e in self.entries if e.desktop_id not in hidden}
+
+        sort_mode = str(self.cfg.get("sort_mode", "alpha")).lower()
+
+        def sort_key(entry: AppEntry) -> tuple[int, float, str]:
+            pin_rank = pinned.index(entry.desktop_id) if entry.desktop_id in pinned else 99999
+            score = -frecency_bonus(self.usage, entry.desktop_id) if sort_mode == "frecency" else 0.0
+            return (pin_rank, score, entry.name_lower)
+
+        folder_items: list[FolderItem] = []
+        used_in_folders: set[str] = set()
+        if isinstance(folders_cfg, list):
+            for f in folders_cfg:
+                if not isinstance(f, dict):
+                    continue
+                fid = str(f.get("id", "")).strip()
+                fname = str(f.get("name", "Folder")).strip() or "Folder"
+                app_ids = [aid for aid in f.get("apps", []) if isinstance(aid, str) and aid in by_id]
+                if not fid or not app_ids:
+                    continue
+                apps = sorted((by_id[aid] for aid in app_ids), key=sort_key)
+                used_in_folders.update(app_ids)
+                folder_items.append(FolderItem(folder_id=fid, name=fname, apps=apps))
+
+        loose_apps = [e for e in self.entries if e.desktop_id not in hidden and e.desktop_id not in used_in_folders]
+        pinned_loose = sorted((e for e in loose_apps if e.desktop_id in pinned), key=sort_key)
+        unpinned_loose = sorted((e for e in loose_apps if e.desktop_id not in pinned), key=sort_key)
+
+        return [*pinned_loose, *folder_items, *unpinned_loose]
+
     def _apply_filter(self, raw_query: str) -> None:
         query = raw_query.strip().casefold()
+        hidden = set(self.layout.get("hidden", []))
         if not query:
-            self.filtered = list(self.entries)
+            self.filtered = self._build_main_items()
         else:
-            scored: list[tuple[int, str, AppEntry]] = []
+            scored: list[tuple[float, str, AppEntry]] = []
             for entry in self.entries:
-                score = match_score(query, entry)
-                if score > 0:
-                    scored.append((-score, entry.name_lower, entry))
+                if entry.desktop_id in hidden:
+                    continue
+                base = match_score(query, entry)
+                if base > 0:
+                    boost = frecency_bonus(self.usage, entry.desktop_id)
+                    scored.append((-(base + boost), entry.name_lower, entry))
             scored.sort(key=lambda item: (item[0], item[1]))
             self.filtered = [item[2] for item in scored]
 
@@ -1264,10 +1454,13 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             chunk = self.filtered[start : start + self.page_size]
             page_buttons: list[Gtk.Button] = []
 
-            for local_i, entry in enumerate(chunk):
+            for local_i, item in enumerate(chunk):
                 row = local_i // self.columns
                 col = local_i % self.columns
-                btn = self._create_app_tile(entry, start + local_i, icon_size)
+                if isinstance(item, FolderItem):
+                    btn = self._create_folder_tile(item, start + local_i, icon_size)
+                else:
+                    btn = self._create_app_tile(item, start + local_i, icon_size)
                 grid.attach(btn, col, row, 1, 1)
                 page_buttons.append(btn)
 
@@ -1295,8 +1488,70 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self._rebuild_dots()
         self._update_selection_highlight()
 
+    def _create_folder_tile(
+        self, folder: FolderItem, global_index: int, icon_size: int
+    ) -> Gtk.Button:
+        btn = Gtk.Button()
+        btn.add_css_class("launchpad-tile")
+        btn.set_has_frame(False)
+        btn.set_can_focus(False)
+        btn.set_cursor_from_name("pointer")
+        btn.set_tooltip_text(f"{folder.name} ({len(folder.apps)} apps)")
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        vbox.set_halign(Gtk.Align.CENTER)
+        vbox.set_valign(Gtk.Align.CENTER)
+
+        mini_grid = Gtk.Grid()
+        mini_grid.add_css_class("launchpad-folder-icon")
+        mini_grid.set_column_spacing(3)
+        mini_grid.set_row_spacing(3)
+        mini_grid.set_halign(Gtk.Align.CENTER)
+        mini_grid.set_valign(Gtk.Align.CENTER)
+        mini_size = max(16, (icon_size - 14) // 2)
+        for i in range(4):
+            r, c = divmod(i, 2)
+            cell = Gtk.Image()
+            cell.set_pixel_size(mini_size)
+            if i < len(folder.apps):
+                paintable = self._get_cached_icon(folder.apps[i].icon, mini_size)
+                if paintable is not None:
+                    cell.set_from_paintable(paintable)
+                else:
+                    cell.set_from_icon_name("application-x-executable")
+            mini_grid.attach(cell, c, r, 1, 1)
+
+        lbl = Gtk.Label(label=folder.name)
+        lbl.add_css_class("launchpad-tile-label")
+        lbl.set_max_width_chars(12)
+        lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        lbl.set_lines(2)
+        lbl.set_wrap(True)
+        lbl.set_wrap_mode(Pango.WrapMode.WORD)
+        lbl.set_justify(Gtk.Justification.CENTER)
+        lbl.set_halign(Gtk.Align.CENTER)
+
+        vbox.append(mini_grid)
+        vbox.append(lbl)
+        btn.set_child(vbox)
+
+        btn.connect("clicked", self._on_tile_clicked, global_index)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", self._on_tile_hover, global_index)
+        btn.add_controller(motion)
+
+        rclick = Gtk.GestureClick()
+        rclick.set_button(3)
+        rclick.connect("pressed", self._on_folder_right_clicked, btn, folder)
+        btn.add_controller(rclick)
+        return btn
+
     def _create_app_tile(
-        self, entry: AppEntry, global_index: int, icon_size: int
+        self,
+        entry: AppEntry,
+        global_index: int | None,
+        icon_size: int,
+        in_folder_id: str | None = None,
     ) -> Gtk.Button:
         btn = Gtk.Button()
         btn.add_css_class("launchpad-tile")
@@ -1335,11 +1590,18 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         vbox.append(lbl)
         btn.set_child(vbox)
 
-        btn.connect("clicked", self._on_tile_clicked, global_index)
+        if global_index is not None:
+            btn.connect("clicked", self._on_tile_clicked, global_index)
+            motion = Gtk.EventControllerMotion()
+            motion.connect("enter", self._on_tile_hover, global_index)
+            btn.add_controller(motion)
+        else:
+            btn.connect("clicked", lambda _b, e=entry: self._launch_entry(e))
 
-        motion = Gtk.EventControllerMotion()
-        motion.connect("enter", self._on_tile_hover, global_index)
-        btn.add_controller(motion)
+        rclick = Gtk.GestureClick()
+        rclick.set_button(3)
+        rclick.connect("pressed", self._on_app_right_clicked, btn, entry, in_folder_id)
+        btn.add_controller(rclick)
 
         return btn
 
@@ -1494,11 +1756,296 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             self._set_page(target_page, move_selection=False)
         self._update_selection_highlight()
 
+    def _close_context_menu(self) -> None:
+        if self._active_popover is not None:
+            self._active_popover.popdown()
+            self._active_popover.unparent()
+            self._active_popover = None
+
+    def _show_context_popover(
+        self, widget: Gtk.Widget, items: list[tuple[str, Callable[[], None], bool]]
+    ) -> None:
+        self._close_context_menu()
+        pop = Gtk.Popover()
+        pop.add_css_class("launchpad-menu")
+        pop.set_has_arrow(False)
+        pop.set_parent(widget)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+        box.set_margin_start(4)
+        box.set_margin_end(4)
+        for label, cb, danger in items:
+            if label == "---":
+                sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+                sep.add_css_class("launchpad-popover-sep")
+                box.append(sep)
+                continue
+            b = Gtk.Button(label=label)
+            b.add_css_class("launchpad-menu-item")
+            if danger:
+                b.add_css_class("danger")
+            b.set_cursor_from_name("pointer")
+            b.connect("clicked", lambda _btn, fn=cb: (self._close_context_menu(), fn()))
+            box.append(b)
+        pop.set_child(box)
+        pop.connect("closed", self._on_context_closed)
+        self._active_popover = pop
+        pop.popup()
+
+    def _on_context_closed(self, pop: Gtk.Popover) -> None:
+        if self._active_popover is pop:
+            self._active_popover = None
+        GLib.idle_add(lambda: (pop.unparent(), False)[1])
+
+    def _on_app_right_clicked(
+        self,
+        _gesture: Gtk.GestureClick,
+        _n_press: int,
+        _x: float,
+        _y: float,
+        btn: Gtk.Button,
+        entry: AppEntry,
+        in_folder_id: str | None,
+    ) -> None:
+        pinned = self.layout.setdefault("pinned", [])
+        is_pinned = entry.desktop_id in pinned
+        menu_items: list[tuple[str, Callable[[], None], bool]] = [
+            ("Open", lambda: self._launch_entry(entry), False),
+            (
+                "Unpin from Top" if is_pinned else "Pin to Top",
+                lambda: self._toggle_pin(entry),
+                False,
+            ),
+            ("Copy Command", lambda: self._copy_exec(entry), False),
+            ("---", lambda: None, False),
+        ]
+        if in_folder_id:
+            menu_items.append(
+                (
+                    "Remove from Folder",
+                    lambda: self._remove_from_folder(entry.desktop_id, in_folder_id),
+                    False,
+                )
+            )
+        else:
+            menu_items.append(
+                ("New Folder with App", lambda: self._create_folder_with(entry), False)
+            )
+            for f in self.layout.get("folders", []):
+                if isinstance(f, dict) and f.get("id"):
+                    fid = str(f["id"])
+                    fname = str(f.get("name", "Folder"))
+                    menu_items.append(
+                        (
+                            f"Move to {fname}",
+                            lambda a=entry.desktop_id, fd=fid: self._add_to_folder(a, fd),
+                            False,
+                        )
+                    )
+        menu_items.append(("---", lambda: None, False))
+        menu_items.append(("Hide App", lambda: self._hide_app(entry), True))
+        self._show_context_popover(btn, menu_items)
+
+    def _on_folder_right_clicked(
+        self,
+        _gesture: Gtk.GestureClick,
+        _n_press: int,
+        _x: float,
+        _y: float,
+        btn: Gtk.Button,
+        folder: FolderItem,
+    ) -> None:
+        menu_items: list[tuple[str, Callable[[], None], bool]] = [
+            ("Open Folder", lambda: self.open_folder(folder.folder_id), False),
+            ("Rename Folder", lambda: self.open_folder(folder.folder_id, focus_title=True), False),
+            ("---", lambda: None, False),
+            ("Ungroup Folder", lambda: self._ungroup_folder(folder.folder_id), True),
+        ]
+        self._show_context_popover(btn, menu_items)
+
+    def _toggle_pin(self, entry: AppEntry) -> None:
+        pinned = self.layout.setdefault("pinned", [])
+        if entry.desktop_id in pinned:
+            pinned.remove(entry.desktop_id)
+            self.show_toast(f"Unpinned {entry.name}")
+        else:
+            pinned.insert(0, entry.desktop_id)
+            self.show_toast(f"Pinned {entry.name}")
+        self._save_layout()
+        self._apply_filter(self.search_entry.get_text())
+
+    def _copy_exec(self, entry: AppEntry) -> None:
+        argv = build_exec_argv(entry)
+        cmd = shlex.join(argv) if argv else entry.exec_cmd
+        self.display.get_clipboard().set(cmd)
+        self.show_toast("Command copied")
+
+    def _hide_app(self, entry: AppEntry) -> None:
+        hidden = self.layout.setdefault("hidden", [])
+        if entry.desktop_id not in hidden:
+            hidden.append(entry.desktop_id)
+        self._save_layout()
+        self._rebuild_bg_popover()
+        if self._active_folder_id:
+            self.open_folder(self._active_folder_id)
+        self._apply_filter(self.search_entry.get_text())
+        self.show_toast(f"Hidden {entry.name}")
+
+    def _on_toggle_sort_clicked(self, _btn: Gtk.Button) -> None:
+        self.bg_popover.popdown()
+        cur = str(self.cfg.get("sort_mode", "alpha")).lower()
+        nxt = "frecency" if cur != "frecency" else "alpha"
+        self.cfg["sort_mode"] = nxt
+        self._writing_config = True
+        try:
+            save_config(self.cfg)
+        finally:
+            GLib.timeout_add(300, self._clear_writing_flag)
+        self._rebuild_bg_popover()
+        self._apply_filter(self.search_entry.get_text())
+        self.show_toast("Sorted by Most Used" if nxt == "frecency" else "Sorted Alphabetically")
+        self._focus_search()
+
+    def _on_restore_hidden_clicked(self, _btn: Gtk.Button) -> None:
+        self.bg_popover.popdown()
+        self.layout["hidden"] = []
+        self._save_layout()
+        self._rebuild_bg_popover()
+        self._apply_filter(self.search_entry.get_text())
+        self.show_toast("All hidden apps restored")
+        self._focus_search()
+
+    def _create_folder_with(self, entry: AppEntry) -> None:
+        folders = self.layout.setdefault("folders", [])
+        fid = f"folder-{int(time.time() * 1000)}"
+        folders.append({"id": fid, "name": "New Folder", "apps": [entry.desktop_id]})
+        self._save_layout()
+        self._apply_filter(self.search_entry.get_text())
+        self.open_folder(fid, focus_title=True)
+
+    def _add_to_folder(self, desktop_id: str, folder_id: str) -> None:
+        for f in self.layout.get("folders", []):
+            if isinstance(f, dict) and f.get("id") == folder_id:
+                apps = f.setdefault("apps", [])
+                if desktop_id not in apps:
+                    apps.append(desktop_id)
+                self._save_layout()
+                self._apply_filter(self.search_entry.get_text())
+                self.show_toast(f"Moved to {f.get('name', 'Folder')}")
+                return
+
+    def _remove_from_folder(self, desktop_id: str, folder_id: str) -> None:
+        folders = self.layout.get("folders", [])
+        for f in list(folders):
+            if isinstance(f, dict) and f.get("id") == folder_id:
+                apps = [a for a in f.get("apps", []) if a != desktop_id]
+                if apps:
+                    f["apps"] = apps
+                    self._save_layout()
+                    self.open_folder(folder_id)
+                else:
+                    folders.remove(f)
+                    self._save_layout()
+                    self.close_folder()
+                self._apply_filter(self.search_entry.get_text())
+                self.show_toast("Removed from folder")
+                return
+
+    def _ungroup_folder(self, folder_id: str) -> None:
+        folders = self.layout.get("folders", [])
+        self.layout["folders"] = [
+            f for f in folders if not (isinstance(f, dict) and f.get("id") == folder_id)
+        ]
+        self._save_layout()
+        if self._active_folder_id == folder_id:
+            self.close_folder()
+        self._apply_filter(self.search_entry.get_text())
+        self.show_toast("Folder ungrouped")
+
+    def open_folder(self, folder_id: str, focus_title: bool = False) -> None:
+        hidden = set(self.layout.get("hidden", []))
+        by_id = {e.desktop_id: e for e in self.entries if e.desktop_id not in hidden}
+        target = next(
+            (f for f in self.layout.get("folders", []) if isinstance(f, dict) and f.get("id") == folder_id),
+            None,
+        )
+        if target is None:
+            self.close_folder()
+            return
+        apps = [by_id[a] for a in target.get("apps", []) if a in by_id]
+        if not apps:
+            self._ungroup_folder(folder_id)
+            return
+
+        self._active_folder_id = folder_id
+        self.folder_title_entry.set_text(str(target.get("name", "Folder")))
+
+        child = self.folder_grid.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self.folder_grid.remove(child)
+            child = nxt
+
+        icon_size = max(32, int(self.cfg.get("icon_size", 56)))
+        cols = 4
+        for i, entry in enumerate(apps):
+            r, c = divmod(i, cols)
+            tile = self._create_app_tile(entry, None, icon_size, in_folder_id=folder_id)
+            self.folder_grid.attach(tile, c, r, 1, 1)
+
+        self.folder_backdrop.set_visible(True)
+        if focus_title:
+            GLib.idle_add(lambda: (self.folder_title_entry.grab_focus(), False)[1])
+
+    def close_folder(self) -> None:
+        if self._active_folder_id:
+            self._commit_folder_title(silent=True)
+        self._active_folder_id = None
+        self.folder_backdrop.set_visible(False)
+
+    def _commit_folder_title(self, silent: bool = False) -> None:
+        if not self._active_folder_id:
+            return
+        new_name = self.folder_title_entry.get_text().strip() or "Folder"
+        for f in self.layout.get("folders", []):
+            if isinstance(f, dict) and f.get("id") == self._active_folder_id:
+                if f.get("name") != new_name:
+                    f["name"] = new_name
+                    self._save_layout()
+                    self._apply_filter(self.search_entry.get_text())
+                    if not silent:
+                        self.show_toast(f"Renamed to {new_name}")
+                break
+
+    def _on_folder_title_commit(self, _entry: Gtk.Entry) -> None:
+        self._commit_folder_title(silent=False)
+        self._focus_search()
+
+    def _on_folder_ungroup_clicked(self, _btn: Gtk.Button) -> None:
+        if self._active_folder_id:
+            self._ungroup_folder(self._active_folder_id)
+
+    def _on_folder_backdrop_clicked(
+        self, _gesture: Gtk.GestureClick, _n_press: int, x: float, y: float
+    ) -> None:
+        picked = self.folder_backdrop.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if picked is self.folder_backdrop:
+            self.close_folder()
+            self._focus_search()
+
+    def _launch_entry(self, entry: AppEntry) -> None:
+        if launch_app(entry):
+            self._record_launch(entry)
+            self.animate_close()
+
     def _launch_index(self, index: int) -> None:
         if 0 <= index < len(self.filtered):
-            entry = self.filtered[index]
-            if launch_app(entry):
-                self.animate_close()
+            item = self.filtered[index]
+            if isinstance(item, FolderItem):
+                self.open_folder(item.folder_id)
+            else:
+                self._launch_entry(item)
 
     def _on_search_changed(self, entry: Gtk.Entry) -> None:
         if self._search_timer_id:
@@ -1551,13 +2098,31 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self._focus_search()
 
     def _on_scroll(
-        self, _ctrl: Gtk.EventControllerScroll, _dx: float, dy: float
+        self, _ctrl: Gtk.EventControllerScroll, dx: float, dy: float
     ) -> bool:
-        if dy > 0:
-            self._set_page(self.current_page + 1)
+        if self._active_folder_id:
+            return False
+        now = time.monotonic()
+        if now < self._scroll_cooldown_until:
             return True
-        if dy < 0:
-            self._set_page(self.current_page - 1)
+        # Prefer horizontal two-finger swipe when dominant, else vertical wheel
+        if abs(dx) > abs(dy) and abs(dx) > 0.05:
+            self._scroll_accum_x += dx
+            if abs(self._scroll_accum_x) >= 0.45:
+                step = 1 if self._scroll_accum_x > 0 else -1
+                self._scroll_accum_x = 0.0
+                self._scroll_accum_y = 0.0
+                self._scroll_cooldown_until = now + 0.24
+                self._set_page(self.current_page + step)
+            return True
+        if abs(dy) > 0.05:
+            self._scroll_accum_y += dy
+            if abs(self._scroll_accum_y) >= 0.55:
+                step = 1 if self._scroll_accum_y > 0 else -1
+                self._scroll_accum_x = 0.0
+                self._scroll_accum_y = 0.0
+                self._scroll_cooldown_until = now + 0.22
+                self._set_page(self.current_page + step)
             return True
         return False
 
@@ -1572,11 +2137,27 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         shift_held = bool(state & Gdk.ModifierType.SHIFT_MASK)
 
         if keyval == Gdk.KEY_Escape:
+            if self._active_popover is not None and self._active_popover.get_visible():
+                self._close_context_menu()
+                return True
             if self.bg_popover.get_visible():
                 self.bg_popover.popdown()
                 return True
+            if self._active_folder_id:
+                self.close_folder()
+                self._focus_search()
+                return True
             self.animate_close()
             return True
+
+        # Let typing inside the folder title entry work normally
+        title_del = self.folder_title_entry.get_delegate()
+        if self._active_folder_id and (
+            self.folder_title_entry.has_focus()
+            or self.folder_title_entry.is_focus()
+            or (title_del is not None and title_del.has_focus())
+        ):
+            return False
 
         if ctrl_held and keyval in (Gdk.KEY_b, Gdk.KEY_B):
             if shift_held:
@@ -1591,6 +2172,8 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             return True
 
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            if self._active_folder_id:
+                return True
             self._launch_index(self.selected_index)
             return True
 

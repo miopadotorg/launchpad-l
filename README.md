@@ -6,11 +6,14 @@ No Electron, no Chromium, no WebKit — just a compact centered floating glass c
 
 ## Features
 
-- **Instant Toggle (`~27–30ms`)** — Runs as an optional warm resident daemon (`--daemon`) using an event-driven Unix domain socket (`$XDG_RUNTIME_DIR/launchpad.sock`) for near-instant open/close with 0% idle CPU.
+- **Instant Toggle (`~27–38ms`)** — Runs as a warm resident daemon (`--daemon`) using an event-driven Unix domain socket (`$XDG_RUNTIME_DIR/launchpad.sock`) for near-instant open/close with 0% idle CPU.
 - **Native Compositor Zoom** — Maps/unmaps immediately on open/close so MangoWM (`layer_rule=animation_type_open/close:zoom`) animates the glass card, blur, and shadow together like Fuzzel.
+- **macOS-Style App Folders** — Group apps into frosted 2×2 mini-icon squircle folders persisted in `~/.config/launchpad/layout.json`. Click or press `Enter` to open an in-card glass folder overlay with inline renaming and one-click ungrouping. Search automatically flattens folders so every app stays findable.
+- **Right-Click Context Menu** — Open, **Pin to Top / Unpin**, **New Folder / Move to Folder / Remove from Folder**, **Copy Command**, and **Hide App** (restorable from the top-right menu).
+- **Frecency / Usage Ranking** — Tracks launch counts and recency in `~/.local/share/launchpad/usage.json`. Search automatically boosts frequently/recently used apps, and the top-right menu toggles between **Alphabetical** and **Most Used** grid sorting (`"sort_mode"` in `config.json`).
+- **Two-Finger Horizontal & Vertical Swipe Paging** — Supports smooth touchpad horizontal/vertical scrolling with debounced cooldown so one swipe flips exactly one page.
 - **XDG Desktop Scanner** — Parses `.desktop` files across `/usr/share/applications`, `/usr/local/share/applications`, Flatpak exports, and `~/.local/share/applications` with proper override precedence, `NoDisplay`/`Hidden` filtering, `TryExec` validation, and `Exec=` field-code stripping (`%u`, `%U`, `%f`, `%F`, `%i`, `%c`, `%k`, etc.).
 - **High-Res Icon Resolution** — Uses GTK4's active `IconTheme` (works great with MacTahoe / WhiteSur / Papirus) with automatic fallbacks.
-- **Instant Fuzzy Search & Keyboard Control** — Real-time scoring across `Name`, `GenericName`, `Comment`, and `Keywords`. Arrow navigation with row-aware rubber-band edge bounce-back, `Tab`/`Shift+Tab` or mouse wheel paging, `Enter` to launch detached, and `Esc` to dismiss.
 - **3 Card Background Modes** — `solid` (translucent frosted glass), `gradient` (CSS linear/radial gradient), or `image` (async Pillow Gaussian blur cached in `~/.cache/launchpad/`). Switch presets with `Ctrl+B`, pick an image with `Ctrl+Shift+B`, or use the top-right switcher popover.
 - **Live Reload** — Watches `~/.config/launchpad/config.json` and `style.css` for instant updates without restarting.
 
@@ -59,7 +62,7 @@ bind=Ctrl,space,spawn,fuzzel
 layer_rule=animation_type_open:zoom,layer_name:launchpad
 layer_rule=animation_type_close:zoom,layer_name:launchpad
 
-# Warm daemon on login for ~27ms instant toggle
+# Warm daemon on login for ~27–38ms instant toggle
 exec_once = sh -lc 'pgrep -x launchpad >/dev/null || launchpad --daemon'
 ```
 
@@ -96,12 +99,13 @@ exec_once sh -lc 'pgrep -x launchpad >/dev/null || launchpad --daemon'
 
 | Shortcut / Flag | Action |
 |---|---|
-| `Type` | Fuzzy search apps (auto-focused on open) |
-| `Arrow Keys` | Move selection (`Up`/`Down` bounce at edges) |
+| `Type` | Fuzzy + frecency search across apps & folders (auto-focused) |
+| `Arrow Keys` | Navigate grid sideways across pages on the same row; bounce at edges |
 | `Shift+Left/Right` | Move text selection cursor in search bar |
-| `Tab` / `Shift+Tab` / Scroll | Switch pages |
-| `Enter` | Launch selected app detached and close |
-| `Esc` | Dismiss |
+| `Tab` / `Shift+Tab` / Swipe / Scroll | Switch pages (horizontal or vertical) |
+| `Enter` | Launch selected app detached (or open folder) |
+| `Right-Click` | Pin, copy command, create/move folder, rename, ungroup, hide app |
+| `Esc` | Close menu / folder overlay / Launchpad |
 | `Ctrl+B` | Cycle card background presets |
 | `Ctrl+Shift+B` | Pick a custom background image |
 | `Ctrl+R` | Reload `config.json` & `style.css` |
@@ -111,9 +115,13 @@ exec_once sh -lc 'pgrep -x launchpad >/dev/null || launchpad --daemon'
 | `launchpad --reload` | Reload config & CSS live |
 | `launchpad --quit` | Stop the daemon cleanly |
 
-## Configuration
+## Configuration & State Files
 
-Edit `~/.config/launchpad/config.json` and `~/.config/launchpad/style.css` (both live-reload automatically). Place custom wallpapers in `~/.config/launchpad/backgrounds/`.
+- `~/.config/launchpad/config.json` — Grid layout, icon size, font, `sort_mode` (`"alpha"` or `"frecency"`), corner radius, background presets (live-reloaded).
+- `~/.config/launchpad/style.css` — Full Liquid Glass styling & transitions (live-reloaded).
+- `~/.config/launchpad/layout.json` — Pinned apps, hidden apps, and folders.
+- `~/.local/share/launchpad/usage.json` — Frecency launch counts & timestamps.
+- `~/.config/launchpad/backgrounds/` — Custom wallpapers.
 
 ## License
 
