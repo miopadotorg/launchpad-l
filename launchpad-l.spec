@@ -5,7 +5,7 @@ Summary:        Lightweight macOS-inspired Liquid Glass application launcher for
 
 License:        AGPL-3.0-or-later
 URL:            https://github.com/miopadotorg/launchpad-l
-Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
+Source0:        %{url}/archive/refs/tags/v%{version}/%{name}-%{version}.tar.gz
 
 BuildArch:      noarch
 
@@ -40,7 +40,7 @@ install -Dpm 0644 config/config.json %{buildroot}%{_datadir}/%{name}/config.json
 install -Dpm 0644 config/style.css %{buildroot}%{_datadir}/%{name}/style.css
 
 %check
-/usr/bin/python3 -m py_compile %{buildroot}%{_bindir}/launchpad-l
+/usr/bin/python3 -B -c "import ast, pathlib; ast.parse(pathlib.Path('launchpad').read_text(encoding='utf-8'))"
 
 %files
 %license LICENSE
