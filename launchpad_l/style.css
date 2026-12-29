@@ -1,0 +1,306 @@
+/* Built-in look. Override from ~/.config/launchpad/style.css instead of
+ * editing this file. */
+
+.lp-window {
+  background: transparent;
+  color: white;
+}
+
+.lp-window.card .lp-root {
+  border: 1px solid alpha(white, 0.16);
+}
+
+/* ---- opening and closing: fade, with the icons settling into place ---- */
+
+.lp-background {
+  opacity: 0;
+  transition: opacity 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.lp-background.open {
+  opacity: 1;
+}
+
+.lp-content {
+  opacity: 0;
+  transform: scale(1.12);
+  transition-property: opacity, transform;
+  transition-duration: 260ms;
+  transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.lp-content.open {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.lp-content.folder-open {
+  opacity: 0.1;
+  transform: scale(0.96);
+}
+
+.lp-content.launching {
+  opacity: 0;
+  transform: scale(1.06);
+}
+
+/* ---- search field ---- */
+
+entry.lp-search {
+  margin-top: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid alpha(white, 0.24);
+  background: alpha(white, 0.13);
+  box-shadow: none;
+  outline: none;
+  color: white;
+  caret-color: white;
+  font-size: 14px;
+}
+
+entry.lp-search:focus-within {
+  outline: none;
+  background: alpha(white, 0.18);
+  border-color: alpha(white, 0.36);
+}
+
+entry.lp-search image,
+entry.lp-search > text > placeholder {
+  color: alpha(white, 0.65);
+}
+
+entry.lp-search > text > selection {
+  background: alpha(white, 0.35);
+  color: white;
+}
+
+button.lp-menu-button {
+  margin: 30px 30px 0 0;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: alpha(white, 0.6);
+}
+
+button.lp-menu-button:hover {
+  background: alpha(white, 0.14);
+  color: white;
+}
+
+.lp-empty {
+  color: alpha(white, 0.75);
+  font-size: 22px;
+}
+
+/* ---- tiles (keep the 8px block padding in step with geometry.py) ---- */
+
+.lp-tile {
+  padding: 8px 0;
+  border-radius: 18px;
+}
+
+.lp-tile.selected {
+  background: alpha(white, 0.18);
+}
+
+.lp-label {
+  padding: 0 4px;
+  color: white;
+  font-size: 13px;
+  font-weight: 500;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+}
+
+.lp-icon-wrap {
+  transition-property: filter, transform, opacity;
+  transition-duration: 120ms;
+}
+
+.lp-tile.pressed .lp-icon-wrap {
+  filter: brightness(0.65);
+  transition-duration: 0ms;
+}
+
+.lp-tile.launching .lp-icon-wrap {
+  transform: scale(1.4);
+  opacity: 0.25;
+}
+
+.lp-tile.dragging .lp-icon-wrap {
+  transform: scale(1.12);
+  filter: drop-shadow(0 10px 14px rgba(0, 0, 0, 0.45));
+}
+
+.lp-tile.dragging .lp-label {
+  opacity: 0;
+}
+
+.lp-tile.merge-target .lp-icon-wrap {
+  border-radius: 24%;
+  background: alpha(white, 0.3);
+  box-shadow: 0 0 0 10px alpha(white, 0.3);
+  transform: scale(1.06);
+}
+
+.lp-folder-icon {
+  border-radius: 24%;
+  background: alpha(white, 0.2);
+  border: 1px solid alpha(white, 0.14);
+}
+
+/* ---- edit ("jiggle") mode ---- */
+
+@keyframes lp-jiggle {
+  0% { transform: rotate(-1.7deg); }
+  50% { transform: rotate(1.7deg); }
+  100% { transform: rotate(-1.7deg); }
+}
+
+.lp-tile.jiggle .lp-icon-wrap {
+  animation: lp-jiggle 270ms ease-in-out infinite;
+}
+
+.lp-tile.jiggle.odd .lp-icon-wrap {
+  animation: lp-jiggle 240ms ease-in-out infinite reverse;
+}
+
+button.lp-delete {
+  margin: -6px 0 0 -6px;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 999px;
+  border: none;
+  background: rgba(225, 226, 232, 0.95);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+  color: #2b2c33;
+  -gtk-icon-size: 12px;
+}
+
+button.lp-delete:hover {
+  background: white;
+}
+
+/* ---- page dots ---- */
+
+.lp-dots {
+  margin-bottom: 30px;
+}
+
+button.lp-dot {
+  margin: 0 5px;
+  min-width: 8px;
+  min-height: 8px;
+  padding: 0;
+  border-radius: 999px;
+  border: none;
+  background: alpha(white, 0.35);
+  box-shadow: none;
+}
+
+button.lp-dot.active {
+  background: white;
+}
+
+/* ---- open folder ---- */
+
+.lp-folder-panel {
+  padding: 20px 24px 10px;
+  border-radius: 38px;
+  background: rgba(150, 152, 165, 0.34);
+  border: 1px solid alpha(white, 0.2);
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.35);
+}
+
+.lp-folder-panel .lp-dots {
+  margin: 0;
+  min-height: 14px;
+}
+
+entry.lp-folder-title {
+  min-height: 46px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+  color: white;
+  caret-color: white;
+  font-size: 30px;
+  font-weight: 500;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+
+entry.lp-folder-title:focus-within {
+  outline: none;
+  background: alpha(white, 0.14);
+}
+
+/* ---- context menu and notifications ---- */
+
+popover.lp-menu > contents {
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid alpha(white, 0.14);
+  background: rgba(38, 40, 50, 0.97);
+  color: white;
+}
+
+popover.lp-menu separator {
+  margin: 5px 8px;
+  background: alpha(white, 0.14);
+}
+
+button.lp-menu-item {
+  min-height: 26px;
+  min-width: 190px;
+  padding: 1px 12px;
+  border-radius: 6px;
+  border: none;
+  background: none;
+  box-shadow: none;
+  color: white;
+  font-weight: normal;
+}
+
+button.lp-menu-item:hover,
+button.lp-menu-item:focus-visible {
+  background: #3f6fe0;
+  outline: none;
+}
+
+button.lp-menu-item.danger {
+  color: #ff9c9c;
+}
+
+button.lp-menu-item.danger:hover {
+  background: #b83c46;
+  color: white;
+}
+
+.lp-menu-header {
+  margin: 7px 12px 2px;
+  font-size: 11px;
+  font-weight: 700;
+  color: alpha(white, 0.5);
+}
+
+.lp-toast {
+  margin-bottom: 62px;
+  padding: 8px 18px;
+  border-radius: 999px;
+  background: rgba(20, 21, 28, 0.9);
+  color: white;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.lp-toast.show {
+  opacity: 1;
+}
