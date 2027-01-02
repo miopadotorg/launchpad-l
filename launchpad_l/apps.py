@@ -9,7 +9,7 @@ import shlex
 import shutil
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .paths import Paths, expand_path
@@ -45,6 +45,15 @@ _ESCAPE = re.compile(r"\\([sntr\\])")
 _ESCAPES = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
 
 
+@dataclass(frozen=True)
+class AppAction:
+    """An extra the app offers, such as "New Private Window"."""
+
+    id: str
+    name: str
+    exec_cmd: str
+
+
 @dataclass
 class AppEntry:
     desktop_id: str
@@ -59,6 +68,8 @@ class AppEntry:
     categories: tuple[str, ...] = ()
     filename: str = ""
     untranslated_name: str = ""
+    wm_class: str = ""
+    actions: tuple[AppAction, ...] = ()
     name_fold: str = field(init=False)
     alt_fold: str = field(init=False)
     tags_fold: str = field(init=False)
@@ -144,12 +155,12 @@ def parse_desktop_file(
         return ("skip", None)
     section = parser["Desktop Entry"]
 
-    def text(key: str) -> str:
+    def text(key: str, source: configparser.SectionProxy = section) -> str:
         for suffix in locales or []:
-            localized = section.get(f"{key}[{suffix}]", "")
+            localized = source.get(f"{key}[{suffix}]", "")
             if localized.strip():
                 return _unescape(localized)
-        return _unescape(section.get(key, ""))
+        return _unescape(source.get(key, ""))
 
     def flag(key: str) -> bool:
         return section.get(key, "").strip().lower() == "true"
@@ -178,6 +189,15 @@ def parse_desktop_file(
         elif shutil.which(try_exec) is None:
             return ("skip", None)
 
+    actions = []
+    for action_id in _list_value(section.get("Actions", "")):
+        group = f"Desktop Action {action_id}"
+        if parser.has_section(group):
+            action = parser[group]
+            label, command = text("Name", action), _unescape(action.get("Exec", ""))
+            if label and command:
+                actions.append(AppAction(action_id, label, command))
+
     return (
         "ok",
         AppEntry(
@@ -193,6 +213,8 @@ def parse_desktop_file(
             categories=tuple(_list_value(section.get("Categories", ""))),
             filename=str(filepath),
             untranslated_name=_unescape(section.get("Name", "")),
+            wm_class=_unescape(section.get("StartupWMClass", "")),
+            actions=tuple(actions),
         ),
     )
 
@@ -257,6 +279,11 @@ def build_argv(entry: AppEntry, terminal: list[str] | None = None) -> list[str]:
         separator = _TERMINAL_SEPARATORS.get(os.path.basename(term[0]), ["-e"])
         return term + separator + argv
     return argv
+
+
+def with_action(entry: AppEntry, action: AppAction) -> AppEntry:
+    """The entry, set up to run one of its actions when launched."""
+    return replace(entry, exec_cmd=action.exec_cmd)
 
 
 def launch(entry: AppEntry, extra_env: Mapping[str, str] | None = None) -> bool:

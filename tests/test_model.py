@@ -1,10 +1,13 @@
 import unittest
 
 from launchpad_l.model import (
+    NEW_FOR_SECONDS,
+    History,
     Layout,
     app_key,
     folder_key,
     folder_name,
+    gathered,
     moved,
     overflow,
     usage_order,
@@ -173,6 +176,89 @@ class OrderTests(unittest.TestCase):
         pages = [["app:a", "folder:f", "app:b"]]
         score = {"app:a": 1, "app:b": 0}
         self.assertEqual(usage_order(pages, score.get, 2), [["folder:f", "app:b"], ["app:a"]])
+
+
+class GatherTests(unittest.TestCase):
+    def test_selected_icons_follow_the_dragged_one(self):
+        pages = [apps("a", "b", "c"), apps("d", "e")]
+        self.assertEqual(
+            gathered(pages, app_key("b"), apps("e", "a"), 3),
+            [apps("b", "e", "a"), apps("c", "d")],
+        )
+
+
+class NewAppTests(unittest.TestCase):
+    def test_only_apps_installed_later_are_new(self):
+        layout = Layout()
+        layout.sync(["a", "b"], 4, now=100, mark_new=True)
+        self.assertEqual(layout.new, {})
+        layout.sync(["a", "b", "c"], 4, now=200, mark_new=True)
+        self.assertEqual(layout.new, {"c": 200})
+        self.assertEqual(Layout.from_dict(layout.to_dict()).new, {"c": 200})
+
+    def test_new_wears_off_and_goes_with_the_app(self):
+        layout = make(["a"])
+        layout.sync(["a", "b", "c"], 4, now=0, mark_new=True)
+        layout.sync(["a", "b"], 4, now=1)
+        self.assertEqual(layout.new, {"b": 0})
+        layout.sync(["a", "b"], 4, now=NEW_FOR_SECONDS + 1)
+        self.assertEqual(layout.new, {})
+
+
+class OrganizeTests(unittest.TestCase):
+    def test_files_apps_by_category(self):
+        names = ["g1", "g2", "g3", "o1", "w1", "x"]
+        layout = make([*names, "w0"], 9)
+        web = layout.create_folder(["w0"], "internet")
+        kinds = {"g": "Games", "o": "Productivity", "w": "Internet"}
+        filed = layout.organize(lambda a: kinds.get(a[0]), ["g2"], 9)
+        # Two games are left without g2: too few for a folder.
+        self.assertEqual(filed, 1)
+        self.assertEqual(layout.folders[web].apps, ["w0", "w1"])
+        self.assertEqual(layout.pages[0][:2], [app_key("g2"), folder_key(web)])
+        filed = layout.organize(lambda a: kinds.get(a[0]), [], 9)
+        self.assertEqual(filed, 3)
+        games = next(f for f in layout.folders.values() if f.name == "Games")
+        self.assertCountEqual(games.apps, ["g1", "g2", "g3"])
+        everything = [k for p in layout.pages for k in p]
+        self.assertEqual(len(everything), len(set(everything)))
+        self.assertFalse(layout.sync([*names, "w0"], 9))
+
+
+class HistoryTests(unittest.TestCase):
+    def test_undo_and_redo(self):
+        layout = make(["a", "b", "c"])
+        history = History(layout)
+        self.assertFalse(history.undo(layout))
+        layout.hide("a")
+        history.record(layout)
+        layout.create_folder(["b", "c"], "F")
+        history.record(layout)
+        history.record(layout)  # nothing changed: no extra step
+        final = layout.arrangement()
+
+        self.assertTrue(history.undo(layout))
+        self.assertEqual(layout.pages, [apps("b", "c")])
+        self.assertTrue(history.undo(layout))
+        self.assertEqual(layout.pages, [apps("a", "b", "c")])
+        self.assertEqual(layout.hidden, [])
+        self.assertFalse(history.can_undo)
+        history.redo(layout)
+        history.redo(layout)
+        self.assertEqual(layout.arrangement(), final)
+        self.assertFalse(history.can_redo)
+
+    def test_undo_keeps_an_app_installed_in_between(self):
+        layout = make(["a", "b"])
+        history = History(layout)
+        layout.move(app_key("b"), 0, 0, 4)
+        history.record(layout)
+        layout.sync(["a", "b", "c"], 4, mark_new=True)
+        history.follow(layout)
+        history.undo(layout)
+        layout.sync(["a", "b", "c"], 4)
+        self.assertEqual(layout.pages, [apps("a", "b", "c")])
+        self.assertIn("c", layout.new)
 
 
 if __name__ == "__main__":

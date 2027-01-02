@@ -2,7 +2,9 @@
 
 A full-screen application launcher for **Wayland**, modelled on the Launchpad
 that macOS shipped up to version 15: large icons in pages over your blurred
-wallpaper, folders, drag-to-arrange and type-to-search.
+wallpaper, folders, drag-to-arrange and type-to-search. It then fixes what
+Launchpad never did: undo, moving several icons at once, tidying up by itself,
+and a search that does more than find names.
 
 Written in Python with GTK4 and optional `gtk4-layer-shell`. No Electron, no
 web view. It is an independent project and ships no Apple artwork.
@@ -19,14 +21,27 @@ web view. It is an independent project and ships no Apple artwork.
   to make a new page. The layout is kept page by page.
 - **Edit mode.** Long-press an icon, hold `Alt`, or press `Ctrl+E`: icons
   wiggle and show a `×` badge that hides them.
+- **Undo.** `Ctrl+Z` takes back any change to the layout, up to 50 steps.
+- **Move several at once.** `Ctrl`+click icons (or click them in edit mode), then
+  drag them together onto a page or into a folder.
+- **Organize into Folders** files your apps by category in one click and leaves
+  the ones you use most in front.
 - **Search as you type** across every app, inside folders too. It ignores
-  accents and ranks what you open often higher.
+  accents, forgives typing mistakes and ranks what you open often higher. It also
+  finds what apps can do ("private" → *New Private Window*), does sums
+  (`15% of 80`) and converts units (`10 km in mi`).
+- **Knows what is open.** A dot marks apps with a window, and opening one
+  switches to it. Works on Sway; Hyprland and niri are supported but not yet
+  tested in a real session.
+- **New apps are marked** with a blue dot until you open them, for two weeks at
+  most.
+- **Works without a mouse**, arranging included. `F1` lists the shortcuts.
 - **Your wallpaper, blurred.** Found automatically for swww/awww, swaybg,
   hyprpaper, waypaper, Sway, KDE Plasma, COSMIC and GNOME-style desktops, or
   use a colour, a gradient or your own picture.
 - **Opens at once.** A small background process waits on a Unix socket.
-- **Live reload** of `config.json` and `style.css`. Newly installed or removed
-  apps show up the next time you open it.
+- **Live.** Installed and removed apps, `config.json` and `style.css` are picked
+  up at once.
 
 ## Compared with macOS Launchpad
 
@@ -38,8 +53,22 @@ web view. It is an independent project and ships no Apple artwork.
 | Edit mode with wiggling icons and `×` | Same, but `×` hides the app; it never uninstalls it |
 | Reopens on the page you left | Same, while the background process runs |
 | Trackpad pinch to open | Not built in: bind a gesture to `launchpad` in your compositor |
-| Download progress and "new app" dots on icons | Not available |
-| Extras | Right-click menus, sorting by most used, a windowed "card" mode, themes |
+| "New app" dots on icons | Same |
+| Download progress on icons | Not available |
+
+What launchpad-l adds:
+
+| | macOS Launchpad | launchpad-l |
+|---|---|---|
+| Undo a layout change | No | `Ctrl+Z`, `Ctrl+Shift+Z` |
+| Move several icons together | No | Yes |
+| Sort apps into folders for you | No | Yes, and you can undo it |
+| Arrange with the keyboard | No | `Ctrl+Shift`+arrows |
+| Search for app actions, sums, units | No (that is Spotlight) | Yes |
+| Typing mistakes in the search | No | Forgiven |
+| Choose between an app's open windows | No | In its right-click menu |
+| Hide an app without uninstalling it | No | Yes, restore one or all |
+| Grid size, themes, card mode, sort by most used | Not in its settings | Yes |
 
 ## Dependencies
 
@@ -217,20 +246,29 @@ enable layer blur for the `launchpad` namespace if you want them frosted.
 | Drag an icon | Move it; drop onto an icon or folder to group |
 | Drag empty space, two-finger swipe, wheel | Change page |
 | Long press | Edit mode |
-| Right click | Menu for the app, folder or empty space |
+| Right click | Menu for the app, folder, selection or empty space |
+| `Ctrl`+click, or click in edit mode | Select several apps |
+| Middle click | Open a new window, even if the app is running |
 
 | Key | Action |
 |---|---|
 | Type | Search |
-| Arrows, then `Enter` | Select and open |
+| Arrows, then `Enter` | Select and open, or switch to its open window |
+| `Ctrl+Enter` | Open a new window, even if the app is running |
+| `↑` from the top row | Reach the answer and app actions |
+| `Ctrl+1` … `Ctrl+9` | Open that app on the page |
 | `Shift+←/→` | Select text in the search field |
 | `Ctrl+←/→`, `Page Up/Down`, `Tab` / `Shift+Tab` | Change page |
 | `Ctrl+E`, or hold `Alt` | Edit mode |
-| `Delete` | Hide the selected app (in edit mode) |
+| `Space` | Add the app to the selection (in edit mode) |
+| `Ctrl+Shift`+arrows | Move the icon |
+| `Delete` | Hide the selected apps (in edit mode) |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo a layout change |
 | `Esc` | Cancel drag, close folder, clear search, leave edit mode, close |
 | `Ctrl+B` | Next background preset |
 | `Ctrl+Shift+B` | Choose a background picture |
 | `Ctrl+R` | Reload |
+| `F1` | List of shortcuts |
 
 | Command | Action |
 |---|---|
@@ -258,6 +296,7 @@ enable layer blur for the `launchpad` namespace if you want them frosted.
 | `sort_mode` | `"manual"` | `"frecency"` puts the most used first |
 | `close_on_focus_loss` | `true` | Close when another window takes focus |
 | `show_menu_button` | `true` | The `⋮` button |
+| `switch_to_running` | `true` | Opening an app that is running goes to its window; `false` always starts it |
 
 Other files:
 

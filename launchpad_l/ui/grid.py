@@ -7,10 +7,9 @@ from collections.abc import Callable
 from gi.repository import Graphene, Gsk, Gtk
 
 from ..geometry import GridMetrics, grid_metrics
-from .tile import Tile
+from .tile import Look, Tile
 
-# (name, icon, folder preview icons) for an item key.
-Describe = Callable[[str], tuple[str, str, tuple[str, ...]]]
+Describe = Callable[[str], Look]
 
 
 def ease_out(t: float) -> float:
@@ -48,6 +47,7 @@ class PagedGrid(Gtk.Widget):
         self.metrics: GridMetrics | None = None
         self.selected: str | None = None
         self.jiggling = False
+        self.marked: list[str] = []  # chosen in edit mode, in that order
         self.dragged: str | None = None
         self._label_height = 18
         self._allocated = (0, 0)
@@ -76,10 +76,11 @@ class PagedGrid(Gtk.Widget):
             if tile is None:
                 tile = Tile(key, size, self.on_delete)
                 self.tiles[key] = tile
-                tile.update(*self.describe(key), size)
+                tile.update(self.describe(key), size)
                 tile.set_parent(self)
             else:
-                tile.update(*self.describe(key), size)
+                tile.update(self.describe(key), size)
+            tile.set_marked(key in self.marked)
             tile.set_jiggle(self.jiggling, index % 2 == 1)
             tile.set_flag("selected", key == self.selected)
             tile.set_opacity(0.0 if key == self.dragged else 1.0)
@@ -113,6 +114,12 @@ class PagedGrid(Gtk.Widget):
         for index, key in enumerate(keys):
             if key in self.tiles:
                 self.tiles[key].set_jiggle(on, index % 2 == 1)
+
+    def set_marked(self, keys: list[str]) -> None:
+        for key in {*self.marked, *keys}:
+            if key in self.tiles:
+                self.tiles[key].set_marked(key in keys)
+        self.marked = list(keys)
 
     def set_dragged(self, key: str | None) -> None:
         for candidate in (self.dragged, key):
@@ -250,7 +257,7 @@ class PagedGrid(Gtk.Widget):
         if sample is not None:
             self._label_height = sample.label.measure(Gtk.Orientation.VERTICAL, -1)[1]
         top, bottom, side = self.insets or (
-            max(72, min(140, round(height * 0.11))),
+            max(98, min(140, round(height * 0.11))),
             max(56, min(110, round(height * 0.085))),
             max(16, round(width * 0.06)),
         )
@@ -269,7 +276,7 @@ class PagedGrid(Gtk.Widget):
             self.metrics = metrics
             self._allocated = (width, height)
             for key, tile in self.tiles.items():
-                tile.update(*self.describe(key), metrics.icon)
+                tile.update(self.describe(key), metrics.icon)
             self._anims.clear()
             self._positions = self._targets()
         shift = self._offset * width

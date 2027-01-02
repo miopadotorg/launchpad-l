@@ -14,12 +14,15 @@ from pathlib import Path
 
 from gi.repository import Gdk, Gio, GLib, Graphene, Gtk
 
-from .. import apps, search
+from .. import apps, search, windows
+from ..answers import answer
 from ..config import Config
 from ..geometry import TILE_PADDING
 from ..model import (
+    History,
     Layout,
     app_key,
+    category_name,
     chunk,
     folder_key,
     folder_name,
@@ -29,13 +32,15 @@ from ..model import (
 )
 from ..paths import Paths
 from ..storage import log, read_json, write_json
-from . import menu
+from . import menu, shortcuts
 from .background import Background
 from .folder import FolderView
 from .grid import PagedGrid, PageDots
 from .keyboard import Keyboard
 from .pointer import Pointer
+from .quick import Quick, QuickRow
 from .style import StyleManager
+from .tile import Look
 
 _IMAGE_SUFFIXES = ("png", "jpg", "jpeg", "webp", "bmp")
 
@@ -58,6 +63,9 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self.apps: dict[str, apps.AppEntry] = {}
         self.app_order: list[str] = []
         self.layout = Layout()
+        self.history = History(self.layout)
+        self.compositor = windows.detect()
+        self.running: dict[str, list[windows.OpenWindow]] = {}
         self.usage: dict = read_json(paths.usage_file) or {}
         self.query = ""
         self.opened = False
@@ -86,6 +94,9 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self.apply_config()
         self.refresh(animate=False)
         self._watch_files()
+        self._app_monitor = Gio.AppInfoMonitor.get()
+        self._app_monitor.connect("changed", self._on_apps_changed)
+        self._expect_app_changes()
 
         self.connect("close-request", self._on_close_request)
         self.connect("notify::is-active", self._on_active)
@@ -121,7 +132,16 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         )
         self.search.connect("changed", self._on_search)
         self.search.connect("icon-press", self._on_search_icon)
-        self.content.add_overlay(self.search)
+
+        self.quick = QuickRow()
+        top = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.START,
+        )
+        top.append(self.search)
+        top.append(self.quick)
+        self.content.add_overlay(top)
 
         self.dots = PageDots(self.grid)
         self.dots.set_valign(Gtk.Align.END)
@@ -227,25 +247,69 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             self.save_layout()
         else:
             self.layout = Layout.from_dict(data)
-        self.sync_layout()
+        self.sync_layout(mark_new=True)
+        self.history.reset(self.layout)
 
-    def sync_layout(self) -> None:
-        if self.layout.sync(self.app_order, self.capacity):
+    def sync_layout(self, mark_new: bool = False) -> None:
+        if self.layout.sync(self.app_order, self.capacity, mark_new=mark_new):
             self.save_layout()
+
+    def update_apps(self) -> bool:
+        """Take in installed, removed or changed apps. True if there were any."""
+        if self._apps_snapshot() == self._snapshot:
+            return False
+        self.load_apps()
+        self.sync_layout(mark_new=True)
+        self.history.follow(self.layout)
+        return True
+
+    @staticmethod
+    def _expect_app_changes() -> None:
+        """Arm the monitor: GLib reports one change, then none until its own
+        list of apps has been used again."""
+        Gio.AppInfo.get_default_for_type("text/plain", False)
+
+    def _on_apps_changed(self, _monitor) -> None:
+        def run() -> bool:
+            if self.pointer.busy:
+                return True  # try again once the icon is dropped
+            self._reload_ids.pop("apps", None)
+            self._expect_app_changes()
+            if self.update_apps() and self.opened:
+                if self.query:
+                    self._show_quick()
+                self.refresh()
+            return False
+
+        if "apps" in self._reload_ids:
+            GLib.source_remove(self._reload_ids["apps"])
+        self._reload_ids["apps"] = GLib.timeout_add(400, run)
 
     def save_layout(self) -> None:
         write_json(self.paths.layout_file, self.layout.to_dict())
 
-    def describe(self, key: str) -> tuple[str, str, tuple[str, ...]]:
-        """(name, icon, folder preview icons) of a layout item."""
+    def describe(self, key: str) -> Look:
         if is_folder(key):
             folder = self.layout.folders.get(ident(key))
             if folder is None:
-                return ("", "", ())
+                return Look()
             visible = self.layout.folder_apps(folder.id, set(self.apps))
-            return (folder.name, "", tuple(self.apps[a].icon for a in visible[:9]))
-        entry = self.apps.get(ident(key))
-        return (entry.name, entry.icon, ()) if entry else ("", "", ())
+            return Look(
+                folder.name,
+                preview=tuple(self.apps[a].icon for a in visible[:9]),
+                running=any(a in self.running for a in visible),
+                new=any(a in self.layout.new for a in visible),
+            )
+        desktop_id = ident(key)
+        entry = self.apps.get(desktop_id)
+        if entry is None:
+            return Look()
+        return Look(
+            entry.name,
+            entry.icon,
+            running=desktop_id in self.running,
+            new=desktop_id in self.layout.new,
+        )
 
     def folder_keys(self, folder_id: str) -> list[str]:
         return [app_key(a) for a in self.layout.folder_apps(folder_id, set(self.apps))]
@@ -281,7 +345,9 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
 
     def refresh(self, animate: bool = True) -> None:
         self.grid.set_pages(self.view_pages(), animate)
-        self.empty.set_visible(bool(self.query) and not self.grid.pages[0])
+        self.empty.set_visible(
+            bool(self.query) and not self.grid.pages[0] and not self.quick.items
+        )
         if self.folder_view.is_open:
             keys = self.folder_keys(self.folder_view.folder_id)
             if not keys:
@@ -380,9 +446,8 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             return
         self.opened = True
         self._was_active = False
-        if self._apps_snapshot() != self._snapshot:
-            self.load_apps()
-            self.sync_layout()
+        self.update_apps()
+        self.running = windows.by_app(self.apps.values(), self.compositor.windows())
         self.search.set_text("")
         self.folder_view.close_folder(animate=False)
         self.content.remove_css_class("folder-open")
@@ -476,10 +541,38 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             self.set_jiggle(False)
         self.query = text
         self.grid.set_selected(None)
+        self._show_quick()
         self.refresh(animate=False)
         self.grid.go_to(0 if text else self._page_before_search, animate=False)
         if text and self.grid.pages[0]:
             self.grid.set_selected(self.grid.pages[0][0])
+        elif self.quick.items:
+            self.quick.select(0)
+
+    def _show_quick(self) -> None:
+        """An answer to the query, and what matching apps can do."""
+        items: list[Quick] = []
+        result = answer(self.query) if self.query else None
+        if result is not None:
+            items.append(
+                Quick(f"= {result}", lambda: self.copy_answer(result), hint="Copy", answer=True)
+            )
+        if self.query:
+            visible = [e for i, e in self.apps.items() if i not in self.layout.hidden]
+            for entry, action in search.match_actions(self.query, visible):
+                items.append(
+                    Quick(
+                        action.name,
+                        lambda e=entry, a=action: self.launch(e.desktop_id, a),
+                        icon=entry.icon or "application-x-executable",
+                        hint=entry.name,
+                    )
+                )
+        self.quick.set_items(items)
+
+    def copy_answer(self, text: str) -> None:
+        self._copy(text)
+        self.dismiss()
 
     def _on_search_icon(self, entry: Gtk.Entry, position: Gtk.EntryIconPosition) -> None:
         if position == Gtk.EntryIconPosition.SECONDARY:
@@ -497,13 +590,34 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             return {}
         return {"XDG_ACTIVATION_TOKEN": token, "DESKTOP_STARTUP_ID": token} if token else {}
 
-    def launch(self, desktop_id: str) -> None:
+    def activate(self, desktop_id: str, new_window: bool = False) -> None:
+        """Open an app: go to its window if it has one, else start it."""
+        found = self.running.get(desktop_id)
+        if found and self.config["switch_to_running"] and not new_window:
+            self.switch_to(desktop_id, found[0])
+        else:
+            self.launch(desktop_id)
+
+    def switch_to(self, desktop_id: str, target: windows.OpenWindow) -> None:
+        if not self.compositor.focus(target.id):
+            self.launch(desktop_id)  # it was closed in the meantime
+            return
+        self._opened(desktop_id)
+
+    def launch(self, desktop_id: str, action: apps.AppAction | None = None) -> None:
         entry = self.apps.get(desktop_id)
         if entry is None:
             return
+        if action is not None:
+            entry = apps.with_action(entry, action)
         if not apps.launch(entry, self._activation_env(entry)):
             self.toast(f"Could not open {entry.name}")
             return
+        self._opened(desktop_id)
+
+    def _opened(self, desktop_id: str) -> None:
+        if self.layout.new.pop(desktop_id, None) is not None:
+            self.save_layout()
         record = self.usage.get(desktop_id)
         count = record.get("count", 0) if isinstance(record, dict) else 0
         self.usage[desktop_id] = {"count": count + 1, "last": time.time()}
@@ -519,6 +633,18 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self.jiggle = on
         self.grid.set_jiggling(on)
         self.folder_view.grid.set_jiggling(on)
+        if not on:
+            self.grid.set_marked([])
+
+    def toggle_mark(self, key: str) -> None:
+        """Add an app to the selection in edit mode, or take it out."""
+        self.set_jiggle(True)
+        marked = list(self.grid.marked)
+        if key in marked:
+            marked.remove(key)
+        else:
+            marked.append(key)
+        self.grid.set_marked(marked)
 
     def open_folder(self, folder_id: str, edit_name: bool = False) -> None:
         folder = self.layout.folders.get(folder_id)
@@ -555,18 +681,78 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
     def _rename_folder(self, folder_id: str, name: str) -> None:
         self.layout.rename_folder(folder_id, name)
         self.save_layout()
+        self.history.record(self.layout)
         self.refresh()
 
     def _commit_layout(self) -> None:
+        self.grid.set_marked([])
         self.sync_layout()
         self.save_layout()
+        self.history.record(self.layout)
         self.refresh()
 
-    def hide_app(self, key: str) -> None:
-        name = self.describe(key)[0]
-        self.layout.hide(ident(key))
+    def undo(self, redo: bool = False) -> None:
+        self.pointer.cancel()
+        step = self.history.redo if redo else self.history.undo
+        if not step(self.layout):
+            self.toast("Nothing to redo" if redo else "Nothing to undo")
+            return
+        self.sync_layout()
+        self.save_layout()
+        self.history.follow(self.layout)
+        if self.config["sort_mode"] != "manual":
+            self.set_config("sort_mode", "manual")
+        self.grid.set_marked([])
+        self.refresh()
+        if self.folder_view.is_open:
+            self.folder_view.set_title(self.layout.folders[self.folder_view.folder_id].name)
+        self.toast("Redone" if redo else "Undone")
+
+    def move_item(self, key: str, dx: int, dy: int) -> None:
+        """Move an icon one place with the keyboard."""
+        grid = self.active_grid
+        self.materialize_sort()
+        if self.folder_view.is_open:
+            keys = [k for page in grid.pages for k in page]
+            target = keys.index(key) + dx + dy * grid.cols
+            if not 0 <= target < len(keys):
+                return
+            self.layout.reorder_in_folder(
+                self.folder_view.folder_id, ident(key), target, [ident(k) for k in keys]
+            )
+        else:
+            page, index = self.layout.find(key) or (0, 0)
+            pages = self.layout.pages
+            target = index + dx + dy * grid.cols
+            if dx and target < 0 and page > 0:
+                page, target = page - 1, self.capacity - 1
+            elif dx and target >= len(pages[page]):
+                if page + 1 == len(pages) and len(pages[page]) == 1:
+                    return
+                page, target = page + 1, 0
+            elif not 0 <= target < len(pages[page]):
+                return
+            self.layout.move(key, page, target, self.capacity)
         self._commit_layout()
-        self.toast(f"Hid {name}. Restore it from the options menu.")
+        number = next((n for n, page in enumerate(grid.pages) if key in page), grid.page)
+        if number != grid.page:
+            grid.go_to(number)
+        grid.set_selected(key)
+
+    def hide_app(self, key: str) -> None:
+        self.hide_apps([key])
+
+    def hide_apps(self, keys: list[str]) -> None:
+        name = self.describe(keys[0]).name if len(keys) == 1 else f"{len(keys)} apps"
+        for key in list(keys):
+            self.layout.hide(ident(key))
+        self._commit_layout()
+        self.toast(f"Hid {name}. Ctrl+Z brings it back." if len(keys) == 1 else f"Hid {name}")
+
+    def restore_app(self, desktop_id: str) -> None:
+        self.layout.unhide(desktop_id)
+        self._commit_layout()
+        self.toast(f"Restored {self.apps[desktop_id].name}")
 
     def restore_hidden(self) -> None:
         self.layout.unhide_all()
@@ -577,14 +763,15 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self._commit_layout()
         self.grid.go_to(0)
 
-    def new_folder(self, key: str) -> None:
-        name = folder_name(self.categories(key), self.categories(key))
-        folder_id = self.layout.create_folder([ident(key)], name)
+    def new_folder(self, keys: list[str]) -> None:
+        name = folder_name(self.categories(keys[0]), self.categories(keys[-1]))
+        folder_id = self.layout.create_folder([ident(k) for k in keys], name)
         self._commit_layout()
         self.open_folder(folder_id, edit_name=True)
 
-    def move_into_folder(self, key: str, folder_id: str) -> None:
-        self.layout.add_to_folder(ident(key), folder_id)
+    def move_into_folder(self, keys: list[str], folder_id: str) -> None:
+        for key in keys:
+            self.layout.add_to_folder(ident(key), folder_id)
         self._commit_layout()
 
     def remove_from_folder(self, key: str) -> None:
@@ -602,12 +789,34 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
         self._commit_layout()
         self.grid.go_to(0)
 
+    def organize(self) -> None:
+        """File apps into folders by category, except the ones used most."""
+        self.close_folder()
+        self.materialize_sort()
+        loose = [ident(k) for p in self.layout.pages for k in p if not is_folder(k)]
+        used = [a for a in loose if search.frecency_bonus(self.usage, a) > 0]
+        used.sort(key=lambda a: self._usage_sort_key(app_key(a)))
+        filed = self.layout.organize(
+            lambda a: category_name(self.apps[a].categories),
+            used[: self.config["grid_columns"]],
+            self.capacity,
+        )
+        self._commit_layout()
+        self.grid.go_to(0)
+        self.toast(
+            f"Filed {filed} apps into folders. Ctrl+Z undoes it."
+            if filed
+            else "Nothing to organize"
+        )
+
+    def _copy(self, text: str) -> None:
+        self.get_display().get_clipboard().set_content(Gdk.ContentProvider.new_for_value(text))
+
     def copy_command(self, key: str) -> None:
         entry = self.apps.get(ident(key))
         if entry is None:
             return
-        text = shlex.join(apps.build_argv(entry))
-        self.get_display().get_clipboard().set_content(Gdk.ContentProvider.new_for_value(text))
+        self._copy(shlex.join(apps.build_argv(entry)))
         self.toast("Command copied")
 
     def toggle_sort(self) -> None:
@@ -693,11 +902,27 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             self.popover.popdown()
         if key is None:
             items = self._options_menu()
+        elif key in self.grid.marked and len(self.grid.marked) > 1:
+            items = self._selection_menu(list(self.grid.marked))
         elif is_folder(key):
             items = self._folder_menu(key)
         else:
             items = self._app_menu(key)
         self.popover = menu.popup(self.root, x, y, items, self._menu_closed)
+
+    def show_hidden(self) -> None:
+        hidden = [self.apps[a] for a in self.layout.hidden if a in self.apps]
+        hidden.sort(key=lambda e: e.name_fold)
+        items: list = [menu.Header("Click to restore")]
+        items += [
+            menu.Item(e.name, lambda i=e.desktop_id: self.restore_app(i)) for e in hidden
+        ]
+        items += [menu.SEPARATOR, menu.Item("Restore All", self.restore_hidden)]
+        x, y = self.root.get_width() / 2, 100
+        self.popover = menu.popup(self.root, x, y, items, self._menu_closed)
+
+    def show_shortcuts(self) -> None:
+        self.popover = shortcuts.popup(self.root, self._menu_closed)
 
     def _menu_closed(self, popover: Gtk.Popover) -> None:
         if self.popover is popover:
@@ -712,14 +937,31 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
     def _app_menu(self, key: str) -> list:
         desktop_id = ident(key)
         parent = self.layout.folder_of(desktop_id)
-        items = [menu.Item("Open", lambda: self.launch(desktop_id))]
+        found = self.running.get(desktop_id, [])
+        items: list = []
+        for target in found[:6]:
+            title = target.title or self.describe(key).name
+            title = title if len(title) <= 40 else title[:39] + "…"
+            items.append(
+                menu.Item(
+                    f"Switch to “{title}”" if len(found) > 1 else "Switch to Window",
+                    lambda t=target: self.switch_to(desktop_id, t),
+                )
+            )
+        items.append(
+            menu.Item("Open Again" if found else "Open", lambda: self.launch(desktop_id))
+        )
+        entry = self.apps.get(desktop_id)
+        for action in entry.actions if entry else ():
+            items.append(menu.Item(action.name, lambda a=action: self.launch(desktop_id, a)))
+        items.append(menu.SEPARATOR)
         if not self.query:
             if parent is None:
                 if self.config["sort_mode"] == "manual":
                     items.append(
                         menu.Item("Move to First Page", lambda: self.move_to_first_page(key))
                     )
-                items.append(menu.Item("New Folder with App", lambda: self.new_folder(key)))
+                items.append(menu.Item("New Folder with App", lambda: self.new_folder([key])))
             else:
                 items.append(
                     menu.Item("Remove from Folder", lambda: self.remove_from_folder(key))
@@ -729,13 +971,31 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
                     items.append(
                         menu.Item(
                             f"Move to “{folder.name}”",
-                            lambda f=folder.id: self.move_into_folder(key, f),
+                            lambda f=folder.id: self.move_into_folder([key], f),
                         )
                     )
         items += [
             menu.Item("Copy Command", lambda: self.copy_command(key)),
             menu.SEPARATOR,
             menu.Item("Hide App", lambda: self.hide_app(key), danger=True),
+        ]
+        return items
+
+    def _selection_menu(self, keys: list[str]) -> list:
+        items: list = [
+            menu.Header(f"{len(keys)} apps selected"),
+            menu.Item("New Folder with Selection", lambda: self.new_folder(keys)),
+        ]
+        for folder in self.layout.folders.values():
+            items.append(
+                menu.Item(
+                    f"Move to “{folder.name}”",
+                    lambda f=folder.id: self.move_into_folder(keys, f),
+                )
+            )
+        items += [
+            menu.SEPARATOR,
+            menu.Item(f"Hide {len(keys)} Apps", lambda: self.hide_apps(keys), danger=True),
         ]
         return items
 
@@ -774,10 +1034,14 @@ class LaunchpadWindow(Gtk.ApplicationWindow):
             )
         items.append(menu.Item("Choose Image…", self.choose_image))
         items.append(menu.SEPARATOR)
+        if self.history.can_undo:
+            items.append(menu.Item("Undo Layout Change", self.undo))
+        items.append(menu.Item("Organize into Folders", self.organize))
         items.append(menu.Item("Arrange Alphabetically", self.arrange_alphabetically))
         hidden = sum(1 for a in self.layout.hidden if a in self.apps)
         if hidden:
-            items.append(menu.Item(f"Restore Hidden Apps ({hidden})", self.restore_hidden))
+            items.append(menu.Item(f"Hidden Apps ({hidden})…", self.show_hidden))
+        items.append(menu.Item("Keyboard Shortcuts", self.show_shortcuts))
         items.append(menu.Item("Reload", self.reload))
         items.append(menu.Item("Quit Launchpad", self.quit_app))
         return items

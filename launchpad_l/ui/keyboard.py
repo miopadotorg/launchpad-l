@@ -79,7 +79,10 @@ class Keyboard:
             self._escape()
             return True
         if keyval in _RETURN:
-            self._activate()
+            self._activate(new_window=control)
+            return True
+        if keyval == Gdk.KEY_F1:
+            window.show_shortcuts()
             return True
         if control:
             return self._shortcut(keyval, shift)
@@ -94,10 +97,16 @@ class Keyboard:
                 return False  # selecting text in the search field
             self._move(*_ARROWS[keyval])
             return True
-        if keyval == Gdk.KEY_Delete and window.jiggle:
+        if window.jiggle and keyval in (Gdk.KEY_Delete, Gdk.KEY_space):
             key = window.active_grid.selected
+            if keyval == Gdk.KEY_Delete and window.grid.marked:
+                window.hide_apps(window.grid.marked)
+                return True
             if key is not None and not is_folder(key):
-                window.hide_app(key)
+                if keyval == Gdk.KEY_Delete:
+                    window.hide_apps([key])
+                elif not window.folder_view.is_open:
+                    window.toggle_mark(key)
                 return True
 
         if not self._within(window.search):
@@ -115,7 +124,8 @@ class Keyboard:
             self._cancel_alt()
             if self._alt_jiggle:
                 self._alt_jiggle = False
-                self.window.set_jiggle(False)
+                if not self.window.grid.marked:  # a selection keeps edit mode on
+                    self.window.set_jiggle(False)
 
     def _alt_held(self) -> bool:
         self._alt_timer = 0
@@ -126,8 +136,20 @@ class Keyboard:
     def _shortcut(self, keyval: int, shift: bool) -> bool:
         window = self.window
         key = Gdk.keyval_to_lower(keyval)
-        if keyval in (Gdk.KEY_Left, Gdk.KEY_Right):
+        if shift and keyval in _ARROWS:
+            if window.query:
+                return False  # selecting words in the search field
+            self._carry(*_ARROWS[keyval])
+        elif keyval in (Gdk.KEY_Left, Gdk.KEY_Right):
             self._turn(-1 if keyval == Gdk.KEY_Left else 1)
+        elif Gdk.KEY_1 <= keyval <= Gdk.KEY_9:
+            items = window.active_grid.current_items()
+            if keyval - Gdk.KEY_1 < len(items):
+                self._open(items[keyval - Gdk.KEY_1], new_window=False)
+        elif key in (Gdk.KEY_z, Gdk.KEY_y):
+            if window.search.get_text():
+                return False  # undoing what was typed
+            window.undo(redo=shift or key == Gdk.KEY_y)
         elif key == Gdk.KEY_e:
             window.set_jiggle(not window.jiggle)
         elif key == Gdk.KEY_b and shift:
@@ -148,6 +170,8 @@ class Keyboard:
             window.close_folder()
         elif window.search.get_text():
             window.search.set_text("")
+        elif window.grid.marked:
+            window.grid.set_marked([])
         elif window.jiggle:
             window.set_jiggle(False)
         else:
@@ -158,25 +182,53 @@ class Keyboard:
         grid.set_selected(None)
         grid.go_to(grid.page + step)
 
-    def _activate(self) -> None:
-        window = self.window
-        grid = window.active_grid
-        key = grid.selected
-        if key not in grid.current_items():
+    def _activate(self, new_window: bool) -> None:
+        if self.window.quick.activate_selected():
+            return
+        grid = self.window.active_grid
+        if grid.selected in grid.current_items():
+            self._open(grid.selected, new_window)
+        else:
             self._move(0, 0)
-        elif is_folder(key):
+
+    def _open(self, key: str, new_window: bool) -> None:
+        window = self.window
+        if is_folder(key):
             window.open_folder(ident(key))
             items = window.folder_view.grid.current_items()
             if items:
                 window.folder_view.grid.set_selected(items[0])
         else:
-            window.launch(ident(key))
+            window.activate(ident(key), new_window)
+
+    def _carry(self, dx: int, dy: int) -> None:
+        """Move the selected icon itself."""
+        window = self.window
+        grid = window.active_grid
+        if window.pointer.drag is not None:
+            return
+        if grid.selected not in grid.current_items():
+            self._move(0, 0)
+            return
+        window.move_item(grid.selected, dx, dy)
 
     def _move(self, dx: int, dy: int) -> None:
         """Move the selection; the first key press only shows it."""
-        grid = self.window.active_grid
+        grid, quick = self.window.active_grid, self.window.quick
         items = grid.current_items()
+        if quick.selected is not None:
+            if dy > 0 and items:
+                quick.select(None)
+                grid.set_selected(items[0])
+            elif dx:
+                quick.select(quick.selected + dx)
+            return
         if not items:
+            return
+        top_row = grid.selected not in items or items.index(grid.selected) < grid.cols
+        if dy < 0 and quick.items and top_row:
+            grid.set_selected(None)
+            quick.select(0)
             return
         self.navigating = True
         if grid.selected not in items:

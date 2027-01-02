@@ -133,6 +133,10 @@ class FolderView(Gtk.Box):
             self._title_before = name
             self._on_rename(self.folder_id, name)
 
+    def set_title(self, name: str) -> None:
+        self._title_before = name
+        self.title.set_text(name)
+
     def revert_title(self) -> None:
         self.title.set_text(self._title_before)
 

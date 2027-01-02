@@ -98,6 +98,42 @@ button.lp-menu-button:hover {
   font-size: 22px;
 }
 
+/* ---- answer and app actions under the search field ---- */
+
+.lp-quick {
+  margin-top: 8px;
+}
+
+button.lp-quick-item {
+  margin: 0 4px;
+  min-height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid alpha(white, 0.16);
+  background: rgba(30, 32, 42, 0.5);
+  box-shadow: none;
+  color: white;
+  font-size: 13px;
+  font-weight: normal;
+}
+
+button.lp-quick-item.answer {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+button.lp-quick-item:hover,
+button.lp-quick-item.selected {
+  background: #3f6fe0;
+  border-color: alpha(white, 0.4);
+}
+
+.lp-quick-hint {
+  color: alpha(white, 0.62);
+  font-size: 12px;
+  font-weight: normal;
+}
+
 /* ---- tiles (keep the 8px block padding in step with geometry.py) ---- */
 
 .lp-tile {
@@ -152,6 +188,42 @@ button.lp-menu-button:hover {
   border-radius: 24%;
   background: alpha(white, 0.2);
   border: 1px solid alpha(white, 0.14);
+}
+
+/* ---- badges: open windows, selection, number of icons dragged ---- */
+
+.lp-running {
+  margin-bottom: -5px;
+  min-width: 5px;
+  min-height: 5px;
+  border-radius: 999px;
+  background: white;
+  box-shadow: 0 0 3px rgba(0, 0, 0, 0.6);
+}
+
+.lp-mark {
+  margin: 0 -4px -4px 0;
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: 999px;
+  border: 2px solid white;
+  background: #3f6fe0;
+  color: white;
+  -gtk-icon-size: 14px;
+}
+
+.lp-tile.marked {
+  background: alpha(white, 0.14);
+}
+
+.lp-count {
+  margin: -8px -8px 0 0;
+  min-width: 26px;
+  min-height: 26px;
+  border-radius: 999px;
+  background: #e5484d;
+  color: white;
+  font-weight: 700;
 }
 
 /* ---- edit ("jiggle") mode ---- */
@@ -289,6 +361,16 @@ button.lp-menu-item.danger:hover {
   font-size: 11px;
   font-weight: 700;
   color: alpha(white, 0.5);
+}
+
+.lp-shortcuts {
+  margin: 4px 16px 14px 4px;
+  font-size: 13px;
+}
+
+.lp-keys {
+  margin-left: 12px;
+  color: alpha(white, 0.7);
 }
 
 .lp-toast {

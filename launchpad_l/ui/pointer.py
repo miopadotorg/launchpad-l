@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from gi.repository import Gdk, GLib, Gtk
 
 from ..geometry import drop_intent
-from ..model import Pages, folder_name, ident, is_folder, moved
+from ..model import Pages, folder_name, gathered, ident, is_folder, moved
 from .grid import PagedGrid
 from .tile import Tile
 
@@ -26,6 +26,7 @@ class Press:
     y: float
     key: str | None
     area: str  # "grid", "folder" or "outside" an open folder
+    extend: bool = False  # Ctrl was held: add to the selection
     mode: str = "pressed"  # then "drag", "swipe" or "ignored"
 
 
@@ -40,6 +41,7 @@ class Drag:
     pages: Pages  # the same with the dragged icon where it would land
     intent: tuple | None = None
     halo: str | None = None  # item currently offered as a folder target
+    others: tuple[str, ...] = ()  # further selected icons coming along
 
 
 class Pointer:
@@ -65,6 +67,10 @@ class Pointer:
         context = Gtk.GestureClick(button=3)
         context.connect("pressed", self._context)
         root.add_controller(context)
+
+        middle = Gtk.GestureClick(button=2)
+        middle.connect("released", self._middle)
+        root.add_controller(middle)
 
         scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
         scroll.connect("scroll", self._scroll)
@@ -132,7 +138,8 @@ class Pointer:
         self.cancel()
         self.window.keyboard.stand_down()
         area, grid, key = self._hit(x, y)
-        self.press = Press(x, y, key, area)
+        control = gesture.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK
+        self.press = Press(x, y, key, area, bool(control))
         self._last = (x, y)
         self._samples = [(GLib.get_monotonic_time(), 0.0)]
         if key is not None:
@@ -191,8 +198,11 @@ class Pointer:
             window.focus_search()
         elif is_folder(press.key):
             window.open_folder(ident(press.key))
-        elif not window.jiggle:
-            window.launch(ident(press.key))
+        elif window.jiggle or (press.extend and not window.query):
+            if press.area == "grid":
+                window.toggle_mark(press.key)
+        else:
+            window.activate(ident(press.key))
 
     def _held(self) -> bool:
         press = self.press
@@ -229,11 +239,16 @@ class Pointer:
             return False
         x, y = window.translate(grid, window.root, *grid.tile_position(press.key))
         ghost = Tile(press.key, grid.metrics.icon)
-        ghost.update(*window.describe(press.key), grid.metrics.icon)
+        ghost.update(window.describe(press.key), grid.metrics.icon)
         ghost.add_css_class("dragging")
         ghost.set_size_request(grid.metrics.tile_w, grid.metrics.tile_h)
         window.drag_layer.put(ghost, x, y)
-        pages = [list(page) for page in grid.pages]
+        others: tuple[str, ...] = ()
+        if folder_id is None and press.key in grid.marked:
+            others = tuple(k for k in grid.marked if k != press.key)
+        if others:
+            ghost.set_count(len(others) + 1)
+        pages = [[k for k in page if k not in others] for page in grid.pages]
         self.drag = Drag(
             key=press.key,
             offset=(press.x - x, press.y - y),
@@ -242,9 +257,12 @@ class Pointer:
             folder_id=folder_id,
             base=pages,
             pages=[list(page) for page in pages],
+            others=others,
         )
         self._edge = 0
         grid.set_dragged(press.key)
+        if others:
+            grid.set_pages(pages)
         return True
 
     def _motion(self, x: float, y: float) -> None:
@@ -406,6 +424,9 @@ class Pointer:
         page, created = grid.page, None
         if commit:
             page, created = self._commit(drag, merge)
+            if drag.others:
+                window.grid.set_marked([])
+        window.history.record(window.layout)
         window.refresh()
         if drag.folder_id is None and page != window.grid.page:
             window.grid.go_to(page, animate=False)
@@ -430,13 +451,18 @@ class Pointer:
                 drag.folder_id, ident(drag.key), order.index(drag.key), visible
             )
         else:
-            page -= sum(1 for p in drag.pages[:page] if not p)
-            layout.pages = [list(p) for p in drag.pages if p] or [[]]
+            group = [ident(drag.key), *map(ident, drag.others)]
+            pages = drag.pages
+            page -= sum(1 for p in pages[:page] if not p)
+            if drag.others:
+                pages = gathered(pages, drag.key, drag.others, window.capacity)
+            layout.pages = [list(p) for p in pages if p] or [[]]
             if merge is not None and is_folder(merge):
-                layout.add_to_folder(ident(drag.key), ident(merge))
+                for desktop_id in group:
+                    layout.add_to_folder(desktop_id, ident(merge))
             elif merge is not None:
                 name = folder_name(window.categories(merge), window.categories(drag.key))
-                created = layout.create_folder([ident(merge), ident(drag.key)], name)
+                created = layout.create_folder([ident(merge), *group], name)
             window.sync_layout()
         window.save_layout()
         return (page, created)
@@ -453,6 +479,13 @@ class Pointer:
             return
         gesture.set_state(Gtk.EventSequenceState.CLAIMED)
         self.window.show_menu(x, y, key)
+
+    def _middle(self, gesture: Gtk.GestureClick, _n: int, x: float, y: float) -> None:
+        if not self.window.opened or self.drag is not None or self._on_control(gesture, x, y):
+            return
+        key = self._hit(x, y)[2]
+        if key is not None and not is_folder(key) and not self.window.jiggle:
+            self.window.activate(ident(key), new_window=True)
 
     # ---- swiping and scrolling ---------------------------------------
 

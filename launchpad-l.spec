@@ -1,5 +1,5 @@
 Name:           launchpad-l
-Version:        2.0.0
+Version:        2.1.0
 Release:        1%{?dist}
 Summary:        Full-screen application launcher for Wayland
 
@@ -52,6 +52,12 @@ install -Dpm 0644 config/config.json %{buildroot}%{_datadir}/%{name}/config.json
 %{_datadir}/%{name}/
 
 %changelog
+* Sat Jan 02 2027 Miopa <281119648+miopadotorg@users.noreply.github.com> - 2.1.0-1
+- Undo and redo for the layout, multiple selection, organizing by category
+- Search finds app actions, does sums and conversions, forgives typing mistakes
+- Show running apps and switch to their windows on Sway, Hyprland and niri
+- Mark new apps, notice installs while open, arrange with the keyboard
+
 * Tue Dec 29 2026 Miopa <281119648+miopadotorg@users.noreply.github.com> - 2.0.0-1
 - Rewrite as a full-screen, paged grid over the blurred wallpaper
 - Folders by drag and drop, live reordering between pages, edit mode

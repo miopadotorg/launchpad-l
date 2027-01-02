@@ -60,6 +60,7 @@ DEFAULTS: dict[str, Any] = {
     "fullscreen": True,
     "close_on_focus_loss": True,
     "show_menu_button": True,
+    "switch_to_running": True,
 }
 
 # Values written by 1.x. A key still holding its old default is treated as
@@ -138,7 +139,7 @@ def sanitize(raw: dict[str, Any]) -> dict[str, Any]:
     icon = int(_number(raw.get("icon_size"), 0, 0, 256))
     cfg["icon_size"] = max(32, icon) if icon else 0
 
-    for key in ("fullscreen", "close_on_focus_loss", "show_menu_button"):
+    for key in ("fullscreen", "close_on_focus_loss", "show_menu_button", "switch_to_running"):
         if isinstance(raw.get(key), bool):
             cfg[key] = raw[key]
 

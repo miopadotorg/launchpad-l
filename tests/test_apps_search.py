@@ -43,6 +43,18 @@ class ParseTests(TempHomeCase):
         self.assertIn("Mine", [e.name for e in found])
         self.assertNotIn("Theirs", [e.name for e in found])
 
+    def test_actions(self):
+        text = DESKTOP + (
+            "Actions=new;broken;missing;\n"
+            "[Desktop Action new]\nName=New Window\nName[de]=Neues Fenster\nExec=nautilus -w\n"
+            "[Desktop Action broken]\nName=No command\n"
+        )
+        entry = self.parse(text, locales=["de"])[1]
+        self.assertEqual([(a.id, a.name) for a in entry.actions], [("new", "Neues Fenster")])
+        started = apps.with_action(entry, entry.actions[0])
+        self.assertEqual(apps.build_argv(started), ["nautilus", "-w"])
+        self.assertEqual(entry.name, "Dateien")
+
     def test_locale_keys(self):
         self.assertEqual(
             apps.locale_keys({"LANG": "de_DE.UTF-8"}),
@@ -94,6 +106,35 @@ class SearchTests(unittest.TestCase):
     def test_unrelated_text_does_not_match(self):
         self.assertEqual(self.names("zzz"), [])
         self.assertEqual(self.names("x"), ["Firefox"])
+
+    def test_typing_mistakes(self):
+        for query in ("firfox", "fierfox", "firefxo", "firexo"):
+            with self.subTest(query):
+                self.assertEqual(self.names(query), ["Firefox"])
+        self.assertEqual(self.names("wrtier"), ["LibreOffice Writer"])
+        self.assertEqual(self.names("firmware"), [])
+        self.assertEqual(self.names("fls"), ["Files"])  # a plain fuzzy match
+
+    def test_typing_mistakes_only_count_when_nothing_else_matches(self):
+        entries = [AppEntry(n, n, "x") for n in ("Mail", "Main Menu")]
+        self.assertEqual([e.name for e in search.rank("mail", entries, {})], ["Mail"])
+
+    def test_actions_by_name(self):
+        entries = [
+            AppEntry("f", "Firefox", "x", actions=(
+                apps.AppAction("p", "New Private Window", "x -p"),
+                apps.AppAction("w", "New Window", "x -w"),
+            )),
+        ]
+
+        def found(query):
+            return [a.id for _, a in search.match_actions(query, entries)]
+
+        self.assertEqual(found("private"), ["p"])
+        self.assertEqual(found("new win"), ["p", "w"])
+        self.assertEqual(found("firefox priv"), ["p"])
+        self.assertEqual(found("firefox"), [])
+        self.assertEqual(found("ne"), [])
 
     def test_usage_breaks_ties(self):
         usage = {"Firefox": {"count": 20, "last": 999.0}}

@@ -9,7 +9,7 @@ from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .apps import AppEntry
+    from .apps import AppAction, AppEntry
 
 _WORD_SPLIT = re.compile(r"[\s\-_./()]+")
 _BOUNDARY = " -_./("
@@ -81,6 +81,66 @@ def match_score(query: str, entry: "AppEntry") -> int:
     return 0
 
 
+def _edits(query: str, word: str, limit: int) -> int:
+    """Typing mistakes between ``query`` and the start of ``word``.
+
+    Counts missing, extra, wrong and swapped letters; more than ``limit`` is
+    reported as ``limit + 1``.
+    """
+    word = word[: len(query) + limit]
+    before: list[int] = []
+    row = list(range(len(word) + 1))
+    for i, a in enumerate(query, 1):
+        before, previous, row = row, before, [i]
+        for j, b in enumerate(word, 1):
+            cost = min(before[j] + 1, row[j - 1] + 1, before[j - 1] + (a != b))
+            if i > 1 and j > 1 and a == word[j - 2] and query[i - 2] == b:
+                cost = min(cost, previous[j - 2] + 1)
+            row.append(cost)
+        if min(row) > limit:
+            return limit + 1
+    return min(row)  # the rest of the word has simply not been typed yet
+
+
+def typo_score(query: str, entry: "AppEntry") -> int:
+    """How well ``entry`` matches a folded query that contains a typing mistake."""
+    if len(query) < 4:
+        return 0
+    limit = 1 if len(query) < 8 else 2
+    best = 0
+    for text in (entry.name_fold, entry.alt_fold):
+        for word in (text, *_WORD_SPLIT.split(text)):
+            # The first letter is nearly always right, and insisting on it
+            # keeps unrelated apps out.
+            if word[:1] == query[0]:
+                best = max(best, limit + 1 - _edits(query, word, limit))
+    return best * 20
+
+
+def match_actions(
+    query: str, entries: Iterable["AppEntry"], limit: int = 4
+) -> list[tuple["AppEntry", "AppAction"]]:
+    """App actions whose name contains every typed word, e.g. "private".
+
+    The app's own name may be one of the words: "firefox private".
+    """
+    typed = [w for w in _WORD_SPLIT.split(fold(query)) if w]
+    if len("".join(typed)) < 3:
+        return []
+    found = []
+    for entry in entries:
+        app_words = _WORD_SPLIT.split(entry.name_fold)
+        for action in entry.actions:
+            words = _WORD_SPLIT.split(fold(action.name))
+            hits = [any(w.startswith(t) for w in words) for t in typed]
+            if any(hits) and all(
+                hit or any(w.startswith(t) for w in app_words)
+                for hit, t in zip(hits, typed)
+            ):
+                found.append((entry, action))
+    return found[:limit]
+
+
 def frecency_bonus(usage: Mapping[str, Any], desktop_id: str, now: float | None = None) -> float:
     record = usage.get(desktop_id)
     if not isinstance(record, dict):
@@ -112,11 +172,15 @@ def rank(
 ) -> list["AppEntry"]:
     """Entries matching ``query``, best first."""
     folded = fold(query.strip())
+    entries = list(entries)
     scored = []
-    for entry in entries:
-        score = match_score(folded, entry)
-        if score > 0:
-            total = score + frecency_bonus(usage, entry.desktop_id, now)
-            scored.append((-total, entry.name_fold, entry.desktop_id, entry))
+    for scorer in (match_score, typo_score):
+        for entry in entries:
+            score = scorer(folded, entry)
+            if score > 0:
+                total = score + frecency_bonus(usage, entry.desktop_id, now)
+                scored.append((-total, entry.name_fold, entry.desktop_id, entry))
+        if scored:
+            break  # only guess at typing mistakes when nothing else matches
     scored.sort(key=lambda item: item[:3])
     return [item[3] for item in scored]

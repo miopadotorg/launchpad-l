@@ -4,14 +4,25 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from typing import NamedTuple
 
-from gi.repository import Gio, Gtk, Pango
+from gi.repository import Gio, GLib, Gtk, Pango
 
 from ..geometry import LABEL_GAP
 from ..model import is_folder
 
 FALLBACK_ICONS = ("application-x-executable", "application-x-generic")
 _IMAGE_SUFFIXES = (".png", ".svg", ".xpm", ".jpg", ".webp")
+
+
+class Look(NamedTuple):
+    """How an item is drawn."""
+
+    name: str = ""
+    icon: str = ""
+    preview: tuple[str, ...] = ()  # icons of the first apps in a folder
+    running: bool = False
+    new: bool = False
 
 
 def icon_image(name: str, size: int) -> Gtk.Image:
@@ -63,10 +74,27 @@ class Tile(Gtk.Box):
         self.key = key
         self.size = size
         self._content: tuple | None = None
+        self._caption: tuple[str, bool] | None = None
 
         self.wrap = Gtk.Overlay(halign=Gtk.Align.CENTER)
         self.wrap.add_css_class("lp-icon-wrap")
         self.append(self.wrap)
+
+        self.running = Gtk.Box(
+            halign=Gtk.Align.CENTER, valign=Gtk.Align.END, can_target=False, visible=False
+        )
+        self.running.add_css_class("lp-running")
+        self.wrap.add_overlay(self.running)
+
+        self.mark = Gtk.Image(
+            icon_name="object-select-symbolic",
+            halign=Gtk.Align.END,
+            valign=Gtk.Align.END,
+            can_target=False,
+            visible=False,
+        )
+        self.mark.add_css_class("lp-mark")
+        self.wrap.add_overlay(self.mark)
 
         self.badge: Gtk.Button | None = None
         if on_delete is not None and not is_folder(key):
@@ -88,18 +116,32 @@ class Tile(Gtk.Box):
         self.label.add_css_class("lp-label")
         self.append(self.label)
 
-    def update(self, name: str, icon: str, folder_icons: tuple[str, ...], size: int) -> None:
-        content = (icon, folder_icons, size)
+    def update(self, look: Look, size: int) -> None:
+        content = (look.icon, look.preview, size)
         if content != self._content:
             self._content = content
             self.size = size
             if is_folder(self.key):
-                self.wrap.set_child(folder_icon(folder_icons, size))
+                self.wrap.set_child(folder_icon(look.preview, size))
             else:
-                self.wrap.set_child(icon_image(icon, size))
-        if self.label.get_label() != name:
-            self.label.set_label(name)
-            self.update_property([Gtk.AccessibleProperty.LABEL], [name])
+                self.wrap.set_child(icon_image(look.icon, size))
+        self.running.set_visible(look.running)
+        if (look.name, look.new) != self._caption:
+            self._caption = (look.name, look.new)
+            name = GLib.markup_escape_text(look.name)
+            self.label.set_markup(f'<span color="#62b6ff">●</span> {name}' if look.new else name)
+            spoken = f"{look.name}, new" if look.new else look.name
+            self.update_property([Gtk.AccessibleProperty.LABEL], [spoken])
+
+    def set_count(self, count: int) -> None:
+        """Show how many icons are being dragged along."""
+        label = Gtk.Label(label=str(count), halign=Gtk.Align.END, valign=Gtk.Align.START)
+        label.add_css_class("lp-count")
+        self.wrap.add_overlay(label)
+
+    def set_marked(self, on: bool) -> None:
+        self.set_flag("marked", on)
+        self.mark.set_visible(on)
 
     def set_flag(self, css_class: str, on: bool) -> None:
         if on:

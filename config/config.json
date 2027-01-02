@@ -45,5 +45,6 @@
   "sort_mode": "manual",
   "fullscreen": true,
   "close_on_focus_loss": true,
-  "show_menu_button": true
+  "show_menu_button": true,
+  "switch_to_running": true
 }

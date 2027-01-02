@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 LAYOUT_VERSION = 2
+NEW_FOR_SECONDS = 14 * 86400  # how long an unopened app counts as new
+UNDO_STEPS = 50
 APP = "app:"
 FOLDER = "folder:"
 
@@ -67,6 +69,18 @@ def moved(pages: Pages, key: str, page: int, index: int, capacity: int) -> Pages
     return overflow(result, capacity)
 
 
+def gathered(pages: Pages, key: str, others: Sequence[str], capacity: int) -> Pages:
+    """A copy of ``pages`` with ``others`` lined up right behind ``key``."""
+    rest = set(others) - {key}
+    result = [[item for item in p if item not in rest] for p in pages]
+    for page in result:
+        if key in page:
+            at = page.index(key) + 1
+            page[at:at] = [o for o in others if o != key]
+            break
+    return overflow(result, capacity)
+
+
 _CATEGORY_NAMES = (
     ("Game", "Games"),
     ("Development", "Developer"),
@@ -94,6 +108,12 @@ def folder_name(target: Iterable[str], dragged: Iterable[str]) -> str:
     return "Untitled"
 
 
+def category_name(categories: Iterable[str]) -> str | None:
+    """The folder an app belongs in when organizing by category."""
+    pool = set(categories)
+    return next((name for category, name in _CATEGORY_NAMES if category in pool), None)
+
+
 @dataclass
 class Folder:
     id: str
@@ -109,6 +129,9 @@ class Layout:
     # Items with nothing to show right now (uninstalled or hidden), mapped to
     # the (page, index) they return to.
     absent: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Apps installed since the layout was made and not opened yet, with the
+    # time they appeared.
+    new: dict[str, float] = field(default_factory=dict)
 
     # ---- persistence -------------------------------------------------
 
@@ -133,6 +156,13 @@ class Layout:
             for key, pos in absent.items():
                 if isinstance(pos, list) and len(pos) == 2 and all(isinstance(n, int) for n in pos):
                     layout.absent[key] = (pos[0], pos[1])
+        new = data.get("new")
+        if isinstance(new, dict):
+            layout.new = {
+                k: float(v)
+                for k, v in new.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
         return layout
 
     def to_dict(self) -> dict[str, Any]:
@@ -144,7 +174,20 @@ class Layout:
             ],
             "hidden": list(self.hidden),
             "absent": {k: list(v) for k, v in self.absent.items()},
+            "new": dict(self.new),
         }
+
+    def arrangement(self) -> dict[str, Any]:
+        """What undo brings back: everything the user can change by hand."""
+        data = self.to_dict()
+        del data["new"]
+        return data
+
+    def restore(self, arrangement: dict[str, Any]) -> None:
+        """Return to an earlier ``arrangement()``. Follow with ``sync``."""
+        earlier = Layout.from_dict(arrangement)
+        self.pages, self.folders = earlier.pages, earlier.folders
+        self.hidden, self.absent = earlier.hidden, earlier.absent
 
     @classmethod
     def from_legacy(cls, data: dict[str, Any], installed: Sequence[str], capacity: int) -> "Layout":
@@ -189,12 +232,21 @@ class Layout:
 
     # ---- keeping in step with the installed apps ---------------------
 
-    def sync(self, installed: Sequence[str], capacity: int) -> bool:
+    def sync(
+        self,
+        installed: Sequence[str],
+        capacity: int,
+        now: float | None = None,
+        mark_new: bool = False,
+    ) -> bool:
         """Reconcile with the installed apps (given in name order).
 
-        Returns True if anything changed.
+        Returns True if anything changed. With ``mark_new``, apps the layout has
+        never seen are remembered as new.
         """
         before = self.to_dict()
+        now = time.time() if now is None else now
+        first_run = not (any(self.pages) or self.folders or self.hidden or self.absent)
         available = set(installed) - set(self.hidden)
 
         claimed: set[str] = set()
@@ -252,6 +304,11 @@ class Layout:
             if len(pages[-1]) >= capacity:
                 pages.append([])
             pages[-1].append(key)
+            if not first_run and not is_folder(key) and mark_new:
+                self.new[ident(key)] = now
+        self.new = {
+            a: t for a, t in self.new.items() if a in available and now - t < NEW_FOR_SECONDS
+        }
 
         self.pages = [p for p in overflow(pages, capacity) if p] or [[]]
         return self.to_dict() != before
@@ -346,6 +403,42 @@ class Layout:
         self.pages = overflow(self.pages, capacity)
         self._tidy()
 
+    def organize(
+        self, category: Callable[[str], str | None], keep: Sequence[str], capacity: int
+    ) -> int:
+        """File loose apps into folders by category; returns how many were filed.
+
+        ``keep`` stays loose, in front. A category needs three apps to earn a
+        folder, unless a folder with its name is already there.
+        """
+        loose = [ident(k) for p in self.pages for k in p if not is_folder(k)]
+        groups: dict[str, list[str]] = {}
+        for desktop_id in loose:
+            name = category(desktop_id)
+            if name and desktop_id not in keep:
+                groups.setdefault(name, []).append(desktop_id)
+        existing = {f.name.casefold(): f for f in reversed(self.folders.values())}
+        filed = 0
+        for name, members in groups.items():
+            folder = existing.get(name.casefold())
+            if folder is None and len(members) < 3:
+                continue
+            if folder is None:
+                folder = Folder(self.new_folder_id(), name)
+                self.folders[folder.id] = folder
+                self.pages[-1].append(folder_key(folder.id))
+            for desktop_id in members:
+                self._detach(app_key(desktop_id))
+                folder.apps.append(desktop_id)
+            filed += len(members)
+        if filed:
+            items = [k for p in self.pages for k in p]
+            front = [app_key(a) for a in keep if app_key(a) in items]
+            folders = [k for k in items if is_folder(k)]
+            rest = [k for k in items if not is_folder(k) and k not in front]
+            self.pages = chunk(front + folders + rest, capacity) or [[]]
+        return filed
+
     def rename_folder(self, folder_id: str, name: str) -> None:
         if folder_id in self.folders and name.strip():
             self.folders[folder_id].name = name.strip()
@@ -359,6 +452,10 @@ class Layout:
             self.pages[position[0]].remove(key)
             self.absent[key] = position
 
+    def unhide(self, desktop_id: str) -> None:
+        if desktop_id in self.hidden:
+            self.hidden.remove(desktop_id)
+
     def unhide_all(self) -> None:
         self.hidden.clear()
 
@@ -367,6 +464,52 @@ class Layout:
         items = sorted((k for p in self.pages for k in p), key=sort_key)
         self.pages = chunk(items, capacity) or [[]]
         self.absent.clear()
+
+
+class History:
+    """Undo and redo for the layout, as a list of earlier arrangements."""
+
+    def __init__(self, layout: Layout) -> None:
+        self.reset(layout)
+
+    def reset(self, layout: Layout) -> None:
+        self._current = layout.arrangement()
+        self._undo: list[dict[str, Any]] = []
+        self._redo: list[dict[str, Any]] = []
+
+    @property
+    def can_undo(self) -> bool:
+        return bool(self._undo)
+
+    @property
+    def can_redo(self) -> bool:
+        return bool(self._redo)
+
+    def record(self, layout: Layout) -> None:
+        """Call after a change by the user. Does nothing if nothing changed."""
+        now = layout.arrangement()
+        if now != self._current:
+            self._undo = [*self._undo, self._current][-UNDO_STEPS:]
+            self._redo.clear()
+            self._current = now
+
+    def follow(self, layout: Layout) -> None:
+        """Accept a change that was not the user's, such as an installed app."""
+        self._current = layout.arrangement()
+
+    def undo(self, layout: Layout) -> bool:
+        return self._step(layout, self._undo, self._redo)
+
+    def redo(self, layout: Layout) -> bool:
+        return self._step(layout, self._redo, self._undo)
+
+    def _step(self, layout: Layout, source: list, target: list) -> bool:
+        if not source:
+            return False
+        target.append(self._current)
+        layout.restore(source.pop())
+        self._current = layout.arrangement()
+        return True
 
 
 def _strings(value: Any) -> list[str]:
