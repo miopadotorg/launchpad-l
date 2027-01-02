@@ -1,26 +1,36 @@
 {
-  "grid_columns": 6,
-  "grid_rows": 4,
-  "icon_size": 56,
+  "config_version": 2,
+  "grid_columns": 7,
+  "grid_rows": 5,
+  "icon_size": 0,
   "corner_radius": 22,
-  "animation_duration_ms": 240,
+  "animation_duration_ms": 260,
   "background": {
-    "mode": "solid",
-    "value": "rgba(22, 24, 34, 0.72)",
-    "blur_radius": 0.0,
-    "overlay_opacity": 0.0
+    "mode": "wallpaper",
+    "value": "",
+    "blur_radius": 36,
+    "overlay_opacity": 0.3
   },
   "presets": [
+    {
+      "name": "Blurred Wallpaper",
+      "mode": "wallpaper",
+      "value": "",
+      "blur_radius": 36,
+      "overlay_opacity": 0.3
+    },
     {
       "name": "Obsidian Glass",
       "mode": "solid",
       "value": "rgba(22, 24, 34, 0.72)",
+      "blur_radius": 0,
       "overlay_opacity": 0.0
     },
     {
       "name": "Lavender Mist",
       "mode": "gradient",
       "value": "linear-gradient(135deg, rgba(30, 30, 46, 0.88) 0%, rgba(49, 50, 68, 0.84) 50%, rgba(69, 71, 90, 0.82) 100%)",
+      "blur_radius": 0,
       "overlay_opacity": 0.08
     },
     {
@@ -32,7 +42,9 @@
     }
   ],
   "font_family": "Inter",
-  "sort_mode": "alpha",
-  "fullscreen": false,
-  "close_on_focus_loss": true
+  "sort_mode": "manual",
+  "fullscreen": true,
+  "close_on_focus_loss": true,
+  "show_menu_button": true,
+  "switch_to_running": true
 }
